@@ -1,0 +1,187 @@
+"""CLI: one-shot question, session continuation, tool listing, ACP server."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from .acp import serve
+from .config import Settings, load_mcp_config
+from .fsm import AgentRunner
+from .llm import LLMClient
+from .mcp import MCPManager
+from .sessions import Session, SessionStore
+from .state import (
+    DoneEvent,
+    ErrorEvent,
+    Event,
+    NoDataEvent,
+    PhaseEvent,
+    TextEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mcp-acp-agent",
+        description="Универсальный агент: OpenAI-совместимый LLM + MCP + ACP",
+    )
+    parser.add_argument("question", nargs="*", help="Вопрос агенту")
+    parser.add_argument("--acp", action="store_true", help="Запустить ACP-сервер (stdio)")
+    parser.add_argument("--list-tools", action="store_true", help="Показать MCP-инструменты")
+    parser.add_argument("--list-sessions", action="store_true", help="Показать сохранённые сессии")
+    parser.add_argument("--session", help="Продолжить существующую сессию по ID")
+    parser.add_argument(
+        "--history",
+        type=Path,
+        help="JSON-файл с предыдущим диалогом: [{\"role\":\"user\",\"content\":\"...\"}]",
+    )
+    parser.add_argument("--mcp-config", type=Path, help="Путь к mcp.json")
+    parser.add_argument("--model", help="Переопределить LLM_MODEL")
+    parser.add_argument("--base-url", help="Переопределить LLM_BASE_URL")
+    parser.add_argument("--verbose", action="store_true", help="Показывать фазы FSM")
+    parser.add_argument("--quiet", action="store_true", help="Не печатать события инструментов")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    try:
+        return asyncio.run(_run(args, parser))
+    except KeyboardInterrupt:
+        return 130
+
+
+async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    settings = Settings()
+    overrides: dict[str, Any] = {}
+    if args.model:
+        overrides["llm_model"] = args.model
+    if args.base_url:
+        overrides["llm_base_url"] = args.base_url
+    if args.mcp_config:
+        overrides["mcp_config"] = args.mcp_config
+    if overrides:
+        settings = settings.model_copy(update=overrides)
+
+    logging.getLogger().setLevel(settings.log_level.upper())
+
+    store = SessionStore(settings.session_db)
+    await store.initialize()
+
+    if args.list_sessions:
+        for session in await store.list():
+            print(f"{session.session_id}  {session.updated_at}  {session.title or ''}")
+        return 0
+
+    mcp_config = load_mcp_config(settings.mcp_config)
+    async with MCPManager(
+        mcp_config, max_result_chars=settings.agent_max_tool_result_chars
+    ) as mcp:
+        if args.list_tools:
+            tools = mcp.describe()
+            if not tools:
+                print("MCP-инструменты не найдены.", file=sys.stderr)
+            for tool in tools:
+                print(f"{tool['name']}  ({tool['server']}.{tool['tool']})")
+            return 0
+
+        llm = LLMClient(settings)
+        try:
+            runner = AgentRunner(llm, mcp, settings)
+
+            if args.acp:
+                await serve(runner, settings, store)
+                return 0
+
+            question = " ".join(args.question).strip()
+            if not question:
+                parser.error("Нужен вопрос или флаг --acp/--list-tools/--list-sessions")
+
+            session = await _get_session(args, store)
+            emit = None if args.quiet else _make_emitter(args.verbose)
+            result = await runner.run(
+                question,
+                history=session.history,
+                emit=emit,
+                permission=_ask_permission,
+            )
+            _remember(session, result, settings)
+            await store.save(session)
+            if emit is not None:
+                print()
+            print(result.answer)
+            print(f"\n[session: {session.session_id}]", file=sys.stderr)
+            return 0 if result.phase.value != "error" else 1
+        finally:
+            await llm.aclose()
+
+
+async def _get_session(args: argparse.Namespace, store: SessionStore) -> Session:
+    if args.session:
+        session = await store.get(args.session)
+        if session is None:
+            raise SystemExit(f"Сессия не найдена: {args.session}")
+        return session
+
+    session = await store.create(cwd=os.getcwd())
+    print(f"[new session: {session.session_id}]", file=sys.stderr)
+    if args.history:
+        history = json.loads(args.history.read_text(encoding="utf-8"))
+        if not isinstance(history, list):
+            raise SystemExit("--history должен содержать JSON-массив сообщений")
+        session.history = history
+    return session
+
+
+def _remember(session: Session, result: Any, settings: Settings) -> None:
+    session.history.append(result.user_message)
+    session.history.append(result.assistant_message)
+    session.trim(settings.agent_history_messages)
+    if not session.title:
+        session.title = result.user_message["content"][:80]
+
+
+async def _ask_permission(record: Any) -> bool:
+    prompt = (
+        f"Разрешить вызов {record.server}.{record.tool} "
+        f"с аргументами {record.arguments}? [y/N] "
+    )
+    answer = await asyncio.to_thread(input, prompt)
+    return answer.strip().lower() in ("y", "yes", "д", "да")
+
+
+def _make_emitter(verbose: bool):
+    async def emit(event: Event) -> None:
+        if isinstance(event, PhaseEvent):
+            if verbose:
+                print(f"[{event.phase.value}]", file=sys.stderr)
+        elif isinstance(event, ToolStartEvent):
+            print(f"→ {event.server}.{event.tool}", file=sys.stderr)
+        elif isinstance(event, ToolEndEvent):
+            status = "ok" if event.ok else "error"
+            print(f"← {event.tool} ({status})", file=sys.stderr)
+        elif isinstance(event, TextEvent):
+            print(event.text, end="", flush=True)
+        elif isinstance(event, NoDataEvent):
+            print(event.reason, file=sys.stderr)
+        elif isinstance(event, ErrorEvent):
+            print(f"Ошибка: {event.message}", file=sys.stderr)
+        elif isinstance(event, DoneEvent):
+            return
+
+    return emit

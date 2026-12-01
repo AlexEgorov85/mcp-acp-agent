@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "allowedTools": ["read_text_file", "list_directory", "search_files"],
+      "timeout": 30
+    }
+  }
+}
