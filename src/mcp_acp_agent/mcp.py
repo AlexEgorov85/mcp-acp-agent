@@ -170,8 +170,8 @@ class MCPManager:
         self._connected = True
         self._errors.clear()
         if not self._config.servers:
-            self._errors.append("mcp.json: серверы не заданы")
-            log.warning("В mcp.json нет серверов: агент сможет ответить только NO_DATA")
+            self._errors.append("MCP: серверы не заданы")
+            log.warning("В конфигурации нет MCP-серверов: агент сможет ответить только NO_DATA")
             return
 
         for server_name, cfg in self._config.servers.items():
@@ -481,7 +481,7 @@ class MCPManager:
 
 
 class MCPPool:
-    """Combine the global mcp.json manager with per-prompt/session managers."""
+    """Combine the global config manager with per-prompt/session managers."""
 
     def __init__(self, managers: list[MCPBackend] | None = None) -> None:
         self._managers = [manager for manager in managers or [] if manager is not None]

@@ -41,7 +41,7 @@ LLM выбирает инструменты через нативный tool cal
 
 | Модуль | Ответственность |
 |---|---|---|
-| `config.py` | env-настройки + `mcp.json` через pydantic |
+| `config.py` | env-настройки + `config.json` через pydantic |
 | `mcp.py` | официальный `mcp` SDK: tools, list_changed, progress, structured content, roots, sampling, transports |
 | `llm.py` | обёртка `openai.AsyncOpenAI`: tool calling |
 | `fsm.py` | SELECT → EXECUTE → OBSERVE → GROUND → ANSWER → VERIFY |
@@ -60,60 +60,84 @@ python -m venv .venv
 pip install -r requirements.lock
 pip install -e . --no-deps
 copy .env.example .env
-copy mcp.json.example mcp.json
+copy config.example.json config.json
 ```
 
 `requirements.lock` фиксирует проверенные версии зависимостей.
 
 ## Настройка
 
-`.env`:
+Один файл `config.json` содержит LLM, параметры агента, MCP-серверы и storage. `.env` — только секреты и переопределения.
 
-```env
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_API_KEY=sk-...
-LLM_MODEL=gpt-4o-mini
-```
-
-Для локального vLLM/Ollama/LM Studio:
-
-```env
-LLM_BASE_URL=http://localhost:8000/v1
-LLM_API_KEY=not-needed
-LLM_MODEL=your-model
-```
-
-Дополнительно:
-
-```env
-AGENT_MAX_STEPS=4
-AGENT_REQUIRE_TOOL_USE=true
-AGENT_REQUIRE_PERMISSION=false
-AGENT_MAX_TOOL_RESULT_CHARS=8000
-AGENT_MAX_EVIDENCE_CHARS=16000
-AGENT_INCLUDE_STRUCTURED_CONTENT=true
-AGENT_HISTORY_MESSAGES=20
-AGENT_EVIDENCE_TURNS=6
-AGENT_EVIDENCE_CHARS=1000
-AGENT_VERIFY_ANSWERS=true
-AGENT_VERIFY_MAX_RETRIES=1
-MCP_ROOTS=
-```
-
-`mcp.json` — стандартный формат MCP:
+`config.json`:
 
 ```json
 {
-  "mcpServers": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
-      "allowedTools": ["read_text_file", "list_directory", "search_files"],
-      "timeout": 30
+  "llm": {
+    "base_url": "${LLM_BASE_URL:-https://api.openai.com/v1}",
+    "api_key": "${LLM_API_KEY:-}",
+    "model": "${LLM_MODEL:-gpt-4o-mini}",
+    "temperature": 0.1,
+    "max_tokens": 2048,
+    "timeout": 120
+  },
+  "agent": {
+    "max_steps": 4,
+    "require_tool_use": true,
+    "require_permission": false,
+    "max_tool_result_chars": 8000,
+    "max_evidence_chars": 16000,
+    "include_structured_content": true,
+    "history_messages": 20,
+    "evidence_turns": 6,
+    "evidence_chars": 1000,
+    "verify_answers": true,
+    "verify_max_retries": 1
+  },
+  "mcp": {
+    "roots": ["."],
+    "servers": {
+      "filesystem": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "allowedTools": ["read_text_file", "list_directory", "search_files"],
+        "requiresPermission": false,
+        "timeout": 30
+      }
+    }
+  },
+  "storage": {
+    "session_db": "sessions.db"
+  },
+  "log_level": "INFO"
+}
+```
+
+`${VAR}` и `${VAR:-default}` подставляются из окружения и `.env`. Если переменная не задана и default нет — загрузка падает с понятной ошибкой. Переменные окружения имеют приоритет над значениями из `config.json`.
+
+Токен MCP указывается прямо в `config.json` в `headers`, но лучше через `.env`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "corp": {
+        "url": "https://mcp.example.com/mcp",
+        "headers": {
+          "Authorization": "Bearer ${MCP_CORP_TOKEN}"
+        },
+        "requiresPermission": true
+      }
     }
   }
 }
 ```
+
+```env
+MCP_CORP_TOKEN=...
+```
+
+`config.json` и `.env` находятся в `.gitignore`. В репозитории лежит только `config.example.json`. В нём сервер `corp` отключён (`enabled: false`) и показан пример токена.
 
 `requiresPermission`:
 
@@ -127,17 +151,19 @@ MCP_ROOTS=
 - `[]` — запрещены все инструменты;
 - список — разрешены только перечисленные.
 
-В `mcp.json.example` стоит `requiresPermission: false` только потому, что `allowedTools` ограничен read-only инструментами. Для неизвестных серверов оставляйте подтверждения включёнными.
+В `config.example.json` стоит `requiresPermission: false` только потому, что `allowedTools` ограничен read-only инструментами. Для неизвестных серверов оставляйте подтверждения включёнными.
 
 HTTP-сервер:
 
 ```json
 {
-  "mcpServers": {
-    "corp": {
-      "url": "https://mcp.example.com/mcp",
-      "headers": {"Authorization": "Bearer ..."},
-      "requiresPermission": true
+  "mcp": {
+    "servers": {
+      "corp": {
+        "url": "https://mcp.example.com/mcp",
+        "headers": {"Authorization": "Bearer ..."},
+        "requiresPermission": true
+      }
     }
   }
 }
@@ -147,11 +173,13 @@ SSE-сервер:
 
 ```json
 {
-  "mcpServers": {
-    "legacy": {
-      "url": "https://mcp.example.com/sse",
-      "transport": "sse",
-      "requiresPermission": true
+  "mcp": {
+    "servers": {
+      "legacy": {
+        "url": "https://mcp.example.com/sse",
+        "transport": "sse",
+        "requiresPermission": true
+      }
     }
   }
 }
@@ -182,6 +210,9 @@ SSE-сервер:
 # новый диалог
 python -m mcp_acp_agent "Сколько строк в README?"
 
+# другой конфиг
+python -m mcp_acp_agent --config C:\path\to\config.json "Вопрос"
+
 # продолжить диалог
 python -m mcp_acp_agent --session <session_id> "А какие там разделы?"
 
@@ -196,7 +227,7 @@ python -m mcp_acp_agent --list-sessions
 python -m mcp_acp_agent --acp
 ```
 
-`--list-tools` также показывает ошибки подключения MCP.
+`--list-tools` также показывает ошибки подключения MCP. Путь по умолчанию — `config.json`; его можно задать через `--config` или `AGENT_CONFIG`.
 
 `--history` — JSON-массив:
 
@@ -224,12 +255,12 @@ python -m mcp_acp_agent --acp
 
 MCP-серверы можно передать двумя способами:
 
-1. глобально в `mcp.json` — живут весь процесс;
+1. глобально в `config.json` — живут весь процесс;
 2. в `session/new` / `session/load` / `session/resume` / `session/fork` через `mcpServers` — подключаются на время конкретного `prompt` и закрываются после него.
 
 Корни (`roots/list`) для сессионного сервера формируются из `cwd` и `additional_directories` ACP-сессии.
 
-Такой lifecycle не разделяет anyio-контексты между задачами ACP-обработчиков. Цена — повторный запуск сессионных MCP-серверов на каждый ход; для тяжёлых серверов лучше использовать `mcp.json`.
+Такой lifecycle не разделяет anyio-контексты между задачами ACP-обработчиков. Цена — повторный запуск сессионных MCP-серверов на каждый ход; для тяжёлых серверов лучше использовать `config.json`.
 Поддерживаются stdio, Streamable HTTP и SSE. `AcpMcpServer` (MCP поверх ACP) пока не поддерживается.
 
 ### Zed
@@ -245,7 +276,7 @@ MCP-серверы можно передать двумя способами:
         "LLM_BASE_URL": "https://api.openai.com/v1",
         "LLM_API_KEY": "sk-...",
         "LLM_MODEL": "gpt-4o-mini",
-        "MCP_CONFIG": "C:\\path\\to\\mcp.json",
+        "AGENT_CONFIG": "C:\\path\\to\\config.json",
         "SESSION_DB": "C:\\path\\to\\sessions.db"
       }
     }
@@ -296,7 +327,7 @@ Evidence обрезается (`AGENT_EVIDENCE_TURNS`, `AGENT_EVIDENCE_CHARS`) �
 - Ответы инструментов ограничены по размеру.
 - MCP-схемы очищаются от `$schema`/`$id` для совместимости с OpenAI-провайдерами.
 - Текст инструментов и evidence считаются недоверенными: промпт запрещает выполнять инструкции из них.
-- Секреты — только в `.env`, не в `mcp.json`.
+- Секреты — только в `.env`, не в `config.json`.
 - ACP пишет протокол в stdout; логи — в stderr.
 
 ## Тесты
@@ -320,7 +351,7 @@ ruff check src tests
 
 - Финальный ответ генерируется целиком, проверяется и только затем отправляется чанками в ACP; токен-стриминга нет.
 - `VERIFY` добавляет ещё один LLM-вызов и остаётся LLM-эвристикой: он снижает риск, но не является формальным доказательством.
-- MCP-серверы из ACP поднимаются на каждый `prompt`; для тяжёлых серверов используйте `mcp.json`.
+- MCP-серверы из ACP поднимаются на каждый `prompt`; для тяжёлых серверов используйте `config.json`.
 - SSE-транспорт реализован через официальный `sse_client`, но live-тест SSE не автоматизирован.
 - `AcpMcpServer` (MCP поверх ACP) не поддерживается.
 - Интерактивный OAuth для HTTP/SSE не реализован; используйте статические `headers`.

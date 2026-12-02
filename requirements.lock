@@ -79,8 +79,10 @@ pydantic-settings==2.13.1
     #   mcp-acp-agent (pyproject.toml)
 pyjwt==2.15.1
     # via mcp
-python-dotenv==1.2.4
-    # via pydantic-settings
+python-dotenv==1.2.2
+    # via
+    #   mcp-acp-agent (pyproject.toml)
+    #   pydantic-settings
 python-multipart==0.0.34
     # via mcp
 pywin32==312

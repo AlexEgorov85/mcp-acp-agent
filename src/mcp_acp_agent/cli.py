@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .acp import serve
-from .config import Settings, load_mcp_config
+from .config import Settings, default_config_path, load_app_config
 from .fsm import AgentRunner
 from .llm import LLMClient
 from .mcp import MCPManager
@@ -45,7 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="JSON-файл с предыдущим диалогом: [{\"role\":\"user\",\"content\":\"...\"}]",
     )
-    parser.add_argument("--mcp-config", type=Path, help="Путь к mcp.json")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=default_config_path(),
+        help="Путь к config.json",
+    )
     parser.add_argument("--model", help="Переопределить LLM_MODEL")
     parser.add_argument("--base-url", help="Переопределить LLM_BASE_URL")
     parser.add_argument("--verbose", action="store_true", help="Показывать фазы FSM")
@@ -68,14 +73,12 @@ def main() -> int:
 
 
 async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    settings = Settings()
+    settings, mcp_config = load_app_config(args.config)
     overrides: dict[str, Any] = {}
     if args.model:
         overrides["llm_model"] = args.model
     if args.base_url:
         overrides["llm_base_url"] = args.base_url
-    if args.mcp_config:
-        overrides["mcp_config"] = args.mcp_config
     if overrides:
         settings = settings.model_copy(update=overrides)
 
@@ -89,7 +92,6 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             print(f"{session.session_id}  {session.updated_at}  {session.title or ''}")
         return 0
 
-    mcp_config = load_mcp_config(settings.mcp_config)
     llm = LLMClient(settings)
     try:
         async with MCPManager(

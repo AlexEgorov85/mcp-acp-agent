@@ -468,7 +468,7 @@ class ACPAgent(Agent):
 def _acp_servers_to_configs(
     mcp_servers: list[Any] | None, cwd: str
 ) -> dict[str, McpServerConfig]:
-    """Convert ACP session MCP servers into the same config used by mcp.json."""
+    """Convert ACP session MCP servers into the same config used by config.json."""
     result: dict[str, McpServerConfig] = {}
     for index, server in enumerate(mcp_servers or []):
         name = str(getattr(server, "name", None) or f"acp_{index}")

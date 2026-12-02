@@ -19,7 +19,9 @@ htmlcov/
 .env
 .env.*
 !.env.example
-mcp.json
+config.json
+config.json.*
+!config.example.json
 sessions.db
 sessions.db-*
 
