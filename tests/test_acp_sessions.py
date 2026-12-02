@@ -1,6 +1,6 @@
 import asyncio
 
-from acp.schema import TextContentBlock
+from acp.schema import DeniedOutcome, RequestPermissionResponse, TextContentBlock
 
 from mcp_acp_agent.acp import ACPAgent
 from mcp_acp_agent.config import Settings
@@ -30,6 +30,10 @@ class FakeLLM:
 
 
 class FakeMCP:
+    def __init__(self, requires_permission=False):
+        self.requires_permission_flag = requires_permission
+        self.calls = []
+
     def tools_for_llm(self):
         return [
             {
@@ -46,25 +50,33 @@ class FakeMCP:
         return ToolInfo("srv", "echo", name, "echo", {})
 
     def requires_permission(self, name):
-        return False
+        return self.requires_permission_flag
 
     @property
     def errors(self):
         return []
 
     async def call_tool(self, name, arguments, progress_callback=None):
+        self.calls.append((name, arguments))
         return ToolResult(True, f"data-{arguments.get('turn')}")
 
 
 class FakeClient:
-    def __init__(self):
+    def __init__(self, allow=True):
         self.updates = []
+        self.permission_requests = 0
+        self.allow = allow
 
     async def session_update(self, session_id, update, **kwargs):
         self.updates.append(update)
 
-    async def request_permission(self, *args, **kwargs):
-        raise AssertionError("permission must not be requested")
+    async def request_permission(self, session_id, tool_call, options, **kwargs):
+        self.permission_requests += 1
+        if self.allow:
+            from acp.schema import AllowedOutcome
+
+            return RequestPermissionResponse(outcome=AllowedOutcome(option_id="allow"))
+        return RequestPermissionResponse(outcome=DeniedOutcome())
 
 
 def settings(**kwargs):
@@ -140,5 +152,31 @@ def test_acp_new_session_is_isolated(tmp_path):
         assert first.session_id != second.session_id
         assert (await store.get(first.session_id)).history == []
         assert (await store.get(second.session_id)).history == []
+
+    asyncio.run(scenario())
+
+
+class OneToolLLM:
+    async def chat(self, messages, tools, *, tool_choice="auto"):
+        return Reply(None, [ToolCall("c1", "srv__echo", {}, "{}")])
+
+
+def test_acp_permission_denied_blocks_tool_call(tmp_path):
+    async def scenario():
+        store = SessionStore(tmp_path / "sessions.db")
+        await store.initialize()
+        mcp = FakeMCP(requires_permission=True)
+        agent = ACPAgent(OneToolLLM(), settings(agent_max_steps=1), store, mcp)
+        client = FakeClient(allow=False)
+        agent.on_connect(client)
+
+        response = await agent.new_session(cwd=str(tmp_path))
+        prompt_response = await agent.prompt(
+            response.session_id, [TextContentBlock(text="Скажи hello")]
+        )
+
+        assert prompt_response.stop_reason == "end_turn"
+        assert client.permission_requests == 1
+        assert mcp.calls == []
 
     asyncio.run(scenario())
