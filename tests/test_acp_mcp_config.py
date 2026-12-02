@@ -12,9 +12,9 @@ from acp.schema import (
 )
 
 from mcp_acp_agent.acp import ACPAgent, _acp_servers_to_configs
-from mcp_acp_agent.config import Settings
+from mcp_acp_agent.config import McpConfig, McpServerConfig, Settings
 from mcp_acp_agent.llm import Reply, ToolCall
-from mcp_acp_agent.mcp import ToolResult
+from mcp_acp_agent.mcp import MCPManager, ToolResult
 from mcp_acp_agent.sessions import SessionStore
 
 
@@ -176,6 +176,42 @@ def test_acp_reload_replaces_session_configs(tmp_path):
         assert new_state.mcp_configs is not None
 
         await agent.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_acp_prompt_uses_global_mcp_across_tasks(tmp_path):
+    async def scenario():
+        store = SessionStore(tmp_path / "sessions.db")
+        await store.initialize()
+        server = Path(__file__).with_name("mcp_echo_server.py")
+        global_mcp = MCPManager(
+            McpConfig(
+                servers={
+                    "echo": McpServerConfig(
+                        command=sys.executable,
+                        args=[str(server)],
+                        timeout=20,
+                        requires_permission=False,
+                    )
+                }
+            )
+        )
+        await global_mcp.connect()
+        try:
+            agent = ACPAgent(ScriptedLLM(), settings(), store, global_mcp)
+            client = FakeClient()
+            agent.on_connect(client)
+            response = await agent.new_session(cwd=str(tmp_path))
+            prompt_response = await asyncio.create_task(
+                agent.prompt(response.session_id, [TextContentBlock(text="Скажи hello")])
+            )
+            assert prompt_response.stop_reason == "end_turn"
+            stored = await store.get(response.session_id)
+            assert stored is not None
+            assert stored.history[-1]["content"] == "echo:hello"
+        finally:
+            await global_mcp.close()
 
     asyncio.run(scenario())
 
