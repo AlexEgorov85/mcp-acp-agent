@@ -9,7 +9,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class McpServerConfig(BaseModel):
-    """One MCP server entry from mcp.json."""
+    """One MCP server entry from mcp.json.
+
+    requiresPermission:
+      - True  -> ask before every tool call;
+      - False -> never ask;
+      - None  -> ask for tools that are not explicitly marked read-only.
+    """
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -21,7 +27,7 @@ class McpServerConfig(BaseModel):
     headers: dict[str, str] | None = None
     enabled: bool = True
     allowed_tools: set[str] | None = Field(default=None, alias="allowedTools")
-    requires_permission: bool = Field(default=False, alias="requiresPermission")
+    requires_permission: bool | None = Field(default=None, alias="requiresPermission")
     timeout: float = 30.0
 
     @property
@@ -66,6 +72,10 @@ class Settings(BaseSettings):
     agent_max_tool_result_chars: int = 8000
     agent_max_evidence_chars: int = 16000
     agent_history_messages: int = 20
+    agent_evidence_turns: int = 6
+    agent_evidence_chars: int = 1000
+    agent_verify_answers: bool = True
+    agent_verify_max_retries: int = 1
     agent_system_prompt: str | None = None
 
     # MCP
@@ -81,4 +91,4 @@ def load_mcp_config(path: Path) -> McpConfig:
     """Read mcp.json; missing file means no servers (agent will return NO_DATA)."""
     if not path.exists():
         return McpConfig()
-    return McpConfig.model_validate_json(path.read_text(encoding="utf-8"))
+    return McpConfig.model_validate_json(path.read_text(encoding="utf-8-sig"))

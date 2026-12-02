@@ -98,6 +98,8 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
                 print("MCP-инструменты не найдены.", file=sys.stderr)
             for tool in tools:
                 print(f"{tool['name']}  ({tool['server']}.{tool['tool']})")
+            for error in mcp.errors:
+                print(f"MCP: {error}", file=sys.stderr)
             return 0
 
         llm = LLMClient(settings)
@@ -105,7 +107,7 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             runner = AgentRunner(llm, mcp, settings)
 
             if args.acp:
-                await serve(runner, settings, store)
+                await serve(llm, settings, store, mcp)
                 return 0
 
             question = " ".join(args.question).strip()
@@ -117,14 +119,16 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             result = await runner.run(
                 question,
                 history=session.history,
+                prior_evidence=session.evidence,
                 emit=emit,
                 permission=_ask_permission,
             )
             _remember(session, result, settings)
             await store.save(session)
-            if emit is not None:
+            if emit is None:
+                print(result.answer)
+            else:
                 print()
-            print(result.answer)
             print(f"\n[session: {session.session_id}]", file=sys.stderr)
             return 0 if result.phase.value != "error" else 1
         finally:
@@ -152,6 +156,8 @@ def _remember(session: Session, result: Any, settings: Settings) -> None:
     session.history.append(result.user_message)
     session.history.append(result.assistant_message)
     session.trim(settings.agent_history_messages)
+    session.evidence.extend(result.evidence)
+    session.trim_evidence(settings.agent_evidence_turns, settings.agent_evidence_chars)
     if not session.title:
         session.title = result.user_message["content"][:80]
 
@@ -161,7 +167,10 @@ async def _ask_permission(record: Any) -> bool:
         f"Разрешить вызов {record.server}.{record.tool} "
         f"с аргументами {record.arguments}? [y/N] "
     )
-    answer = await asyncio.to_thread(input, prompt)
+    try:
+        answer = await asyncio.to_thread(input, prompt)
+    except EOFError:
+        return False
     return answer.strip().lower() in ("y", "yes", "д", "да")
 
 
@@ -178,9 +187,9 @@ def _make_emitter(verbose: bool):
         elif isinstance(event, TextEvent):
             print(event.text, end="", flush=True)
         elif isinstance(event, NoDataEvent):
-            print(event.reason, file=sys.stderr)
+            print(event.reason)
         elif isinstance(event, ErrorEvent):
-            print(f"Ошибка: {event.message}", file=sys.stderr)
+            print(f"Ошибка: {event.message}")
         elif isinstance(event, DoneEvent):
             return
 

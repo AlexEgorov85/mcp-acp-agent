@@ -44,8 +44,10 @@ from acp.schema import (
 )
 
 from . import __version__
-from .config import Settings
+from .config import McpConfig, McpServerConfig, Settings
 from .fsm import AgentRunner
+from .llm import LLMClient
+from .mcp import MCPBackend, MCPManager, MCPPool
 from .sessions import Session, SessionStore
 from .state import (
     DoneEvent,
@@ -66,15 +68,25 @@ log = logging.getLogger(__name__)
 class _SessionState:
     session: Session
     task: asyncio.Task[Any] | None = None
+    mcp: MCPManager | None = None
 
 
 class ACPAgent(Agent):
     """ACP agent implementation over the shared FSM runner."""
 
-    def __init__(self, runner: AgentRunner, settings: Settings, store: SessionStore) -> None:
-        self._runner = runner
+    def __init__(
+        self,
+        llm: LLMClient,
+        settings: Settings,
+        store: SessionStore,
+        global_mcp: MCPBackend,
+    ) -> None:
+        self._llm = llm
         self._settings = settings
         self._store = store
+        self._global_mcp = (
+            global_mcp if isinstance(global_mcp, MCPPool) else MCPPool([global_mcp])
+        )
         self._conn: Client | None = None
         self._sessions: dict[str, _SessionState] = {}
 
@@ -104,39 +116,64 @@ class ACPAgent(Agent):
             agent_info=Implementation(name="mcp-acp-agent", version=__version__),
         )
 
-    async def new_session(self, cwd: str, **kwargs: Any) -> NewSessionResponse:
+    async def new_session(
+        self,
+        cwd: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> NewSessionResponse:
         session = await self._store.create(cwd=cwd)
-        self._sessions[session.session_id] = _SessionState(session)
+        state = _SessionState(session)
+        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
+        self._sessions[session.session_id] = state
         return NewSessionResponse(session_id=session.session_id)
 
     async def load_session(
-        self, cwd: str, session_id: str, **kwargs: Any
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
     ) -> LoadSessionResponse | None:
         session = await self._store.get(session_id)
         if session is None:
             return None
-        self._sessions[session_id] = _SessionState(session)
+        state = _SessionState(session)
+        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
+        self._sessions[session_id] = state
         # ACP expects the agent to replay the conversation to the client.
         for message in session.history:
             await self._replay(session_id, message)
         return LoadSessionResponse()
 
     async def resume_session(
-        self, session_id: str, cwd: str, **kwargs: Any
+        self,
+        session_id: str,
+        cwd: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
     ) -> ResumeSessionResponse:
         session = await self._store.get(session_id)
         if session is None:
             raise ValueError(f"Сессия не найдена: {session_id}")
-        self._sessions[session_id] = _SessionState(session)
+        state = _SessionState(session)
+        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
+        self._sessions[session_id] = state
         return ResumeSessionResponse()
 
     async def fork_session(
-        self, session_id: str, cwd: str, **kwargs: Any
+        self,
+        session_id: str,
+        cwd: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
     ) -> ForkSessionResponse:
         child = await self._store.fork(session_id, cwd)
         if child is None:
             raise ValueError(f"Сессия не найдена: {session_id}")
-        self._sessions[child.session_id] = _SessionState(child)
+        state = _SessionState(child)
+        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
+        self._sessions[child.session_id] = state
         return ForkSessionResponse(session_id=child.session_id)
 
     async def list_sessions(
@@ -157,14 +194,12 @@ class ACPAgent(Agent):
 
     async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse:
         state = self._sessions.pop(session_id, None)
-        if state and state.task and not state.task.done():
-            state.task.cancel()
+        await self._stop_session(state)
         return CloseSessionResponse()
 
     async def delete_session(self, session_id: str, **kwargs: Any) -> DeleteSessionResponse:
         state = self._sessions.pop(session_id, None)
-        if state and state.task and not state.task.done():
-            state.task.cancel()
+        await self._stop_session(state)
         await self._store.delete(session_id)
         return DeleteSessionResponse()
 
@@ -184,10 +219,12 @@ class ACPAgent(Agent):
 
         task = asyncio.current_task()
         state.task = task
+        runner = self._runner_for(state)
         try:
-            result = await self._runner.run(
+            result = await runner.run(
                 question,
                 history=state.session.history,
+                prior_evidence=state.session.evidence,
                 emit=lambda event: self._emit(session_id, event),
                 permission=lambda record: self._permission(session_id, record),
             )
@@ -207,7 +244,39 @@ class ACPAgent(Agent):
         if state and state.task and not state.task.done():
             state.task.cancel()
 
-    # --- translation helpers --------------------------------------------
+    # --- session helpers ------------------------------------------------
+
+    def _runner_for(self, state: _SessionState) -> AgentRunner:
+        managers: list[MCPBackend] = [self._global_mcp]
+        if state.mcp is not None:
+            managers.append(state.mcp)
+        return AgentRunner(self._llm, MCPPool(managers), self._settings)
+
+    async def _connect_session_mcp(
+        self, mcp_servers: list[Any] | None, cwd: str
+    ) -> MCPManager | None:
+        configs = _acp_servers_to_configs(mcp_servers, cwd)
+        if not configs:
+            return None
+        manager = MCPManager(
+            McpConfig(servers=configs),
+            max_result_chars=self._settings.agent_max_tool_result_chars,
+        )
+        await manager.connect()
+        if not manager.tools_for_llm():
+            errors = "; ".join(manager.errors) or "серверы не вернули инструментов"
+            await manager.close()
+            raise ValueError(f"Не удалось подключить MCP-серверы из ACP: {errors}")
+        return manager
+
+    async def _stop_session(self, state: _SessionState | None) -> None:
+        if state is None:
+            return
+        if state.task and not state.task.done():
+            state.task.cancel()
+        if state.mcp is not None:
+            await state.mcp.close()
+            state.mcp = None
 
     async def _restore(self, session_id: str) -> _SessionState | None:
         session = await self._store.get(session_id)
@@ -221,6 +290,11 @@ class ACPAgent(Agent):
         session.history.append(result.user_message)
         session.history.append(result.assistant_message)
         session.trim(self._settings.agent_history_messages)
+        session.evidence.extend(result.evidence)
+        session.trim_evidence(
+            self._settings.agent_evidence_turns,
+            self._settings.agent_evidence_chars,
+        )
         if not session.title:
             session.title = result.user_message["content"][:80]
 
@@ -271,7 +345,7 @@ class ACPAgent(Agent):
         elif isinstance(event, ErrorEvent):
             await self._send_text(session_id, f"Ошибка: {event.message}")
         elif isinstance(event, DoneEvent):
-            # Text was already streamed by the FSM.
+            # Text was already emitted in chunks before DONE.
             return
 
     async def _send_text(self, session_id: str, text: str) -> None:
@@ -306,6 +380,41 @@ class ACPAgent(Agent):
         )
 
 
+def _acp_servers_to_configs(
+    mcp_servers: list[Any] | None, cwd: str
+) -> dict[str, McpServerConfig]:
+    """Convert ACP session MCP servers into the same config used by mcp.json."""
+    result: dict[str, McpServerConfig] = {}
+    for index, server in enumerate(mcp_servers or []):
+        name = str(getattr(server, "name", None) or f"acp_{index}")
+        command = getattr(server, "command", None)
+        url = getattr(server, "url", None)
+        if command:
+            env = {
+                str(item.name): str(getattr(item, "value", ""))
+                for item in (getattr(server, "env", None) or [])
+            }
+            result[name] = McpServerConfig(
+                command=str(command),
+                args=[str(arg) for arg in (getattr(server, "args", None) or [])],
+                env=env or None,
+                cwd=cwd,
+            )
+        elif url:
+            headers = {
+                str(item.name): str(getattr(item, "value", ""))
+                for item in (getattr(server, "headers", None) or [])
+            }
+            result[name] = McpServerConfig(url=str(url), headers=headers or None)
+        else:
+            log.warning(
+                "ACP MCP server %s (%s) не поддерживается",
+                name,
+                type(server).__name__,
+            )
+    return result
+
+
 def _prompt_text(prompt: list[Any]) -> str:
     parts: list[str] = []
     for block in prompt:
@@ -314,6 +423,11 @@ def _prompt_text(prompt: list[Any]) -> str:
     return "\n".join(parts).strip()
 
 
-async def serve(runner: AgentRunner, settings: Settings, store: SessionStore) -> None:
+async def serve(
+    llm: LLMClient,
+    settings: Settings,
+    store: SessionStore,
+    global_mcp: MCPBackend,
+) -> None:
     """Run ACP agent over stdio until the client closes the connection."""
-    await run_agent(ACPAgent(runner, settings, store))
+    await run_agent(ACPAgent(llm, settings, store, global_mcp))

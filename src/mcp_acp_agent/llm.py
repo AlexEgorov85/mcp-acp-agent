@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -82,21 +81,6 @@ class LLMClient:
                 )
             )
         return Reply(content=message.content, tool_calls=calls)
-
-    async def stream(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
-        stream = await self._client.chat.completions.create(
-            model=self._settings.llm_model,
-            messages=messages,
-            temperature=self._settings.llm_temperature,
-            max_tokens=self._settings.llm_max_tokens,
-            stream=True,
-        )
-        async for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta.content
-            if delta:
-                yield delta
 
     async def aclose(self) -> None:
         await self._client.close()

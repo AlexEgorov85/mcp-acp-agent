@@ -15,7 +15,7 @@ import logging
 import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -42,6 +42,44 @@ class ToolResult:
     error: str | None = None
 
 
+class MCPBackend(Protocol):
+    """Anything the FSM can use: MCPManager or MCPPool."""
+
+    def tools_for_llm(self) -> list[dict[str, Any]]: ...
+
+    def tool_info(self, namespaced: str) -> ToolInfo | None: ...
+
+    def requires_permission(self, namespaced: str) -> bool: ...
+
+    async def call_tool(self, namespaced: str, arguments: dict[str, Any]) -> ToolResult: ...
+
+    @property
+    def errors(self) -> list[str]: ...
+
+
+def clean_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep only the parts most OpenAI-compatible servers accept."""
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    result = dict(schema)
+    result.pop("$schema", None)
+    result.pop("$id", None)
+    result.setdefault("type", "object")
+    if result.get("type") == "object":
+        result.setdefault("properties", {})
+    return result
+
+
+def _is_read_only(tool: Any) -> bool:
+    annotations = getattr(tool, "annotations", None)
+    if annotations is None:
+        return False
+    value = getattr(annotations, "readOnlyHint", None)
+    if value is None:
+        value = getattr(annotations, "read_only_hint", None)
+    return bool(value)
+
+
 def make_tool_name(server: str, tool: str) -> str:
     """Build an OpenAI-safe tool name: server__tool, max 64 chars."""
     raw = f"{server}__{tool}"
@@ -64,7 +102,12 @@ class MCPManager:
         self._tool_refs: dict[str, tuple[str, str]] = {}
         self._timeouts: dict[str, float] = {}
         self._permission_tools: set[str] = set()
+        self._errors: list[str] = []
         self._connected = False
+
+    @property
+    def errors(self) -> list[str]:
+        return list(self._errors)
 
     async def __aenter__(self) -> MCPManager:
         await self.connect()
@@ -77,7 +120,9 @@ class MCPManager:
         if self._connected:
             return
         self._connected = True
+        self._errors.clear()
         if not self._config.servers:
+            self._errors.append("mcp.json: серверы не заданы")
             log.warning("В mcp.json нет серверов: агент сможет ответить только NO_DATA")
             return
 
@@ -86,7 +131,8 @@ class MCPManager:
                 continue
             try:
                 await self._connect_server(server_name, cfg)
-            except Exception:
+            except Exception as exc:
+                self._errors.append(f"{server_name}: {exc}")
                 log.exception("Не удалось подключить MCP-сервер %s", server_name)
 
     async def _connect_server(self, server_name: str, cfg: McpServerConfig) -> None:
@@ -127,15 +173,24 @@ class MCPManager:
                     name=tool.name,
                     namespaced=namespaced,
                     description=tool.description or tool.name,
-                    input_schema=tool.inputSchema or {"type": "object", "properties": {}},
+                    input_schema=clean_schema(tool.inputSchema),
                 )
                 self._tool_refs[namespaced] = (server_name, tool.name)
                 self._timeouts[namespaced] = cfg.timeout
-                if cfg.requires_permission:
+                if self._tool_requires_permission(cfg, tool):
                     self._permission_tools.add(namespaced)
             cursor = getattr(result, "nextCursor", None)
             if not cursor:
                 break
+
+    @staticmethod
+    def _tool_requires_permission(cfg: McpServerConfig, tool: Any) -> bool:
+        if cfg.requires_permission is True:
+            return True
+        if cfg.requires_permission is False:
+            return False
+        # Default: read-only tools are safe; everything else needs confirmation.
+        return not _is_read_only(tool)
 
     # --- API for the FSM -------------------------------------------------
 
@@ -199,12 +254,20 @@ class MCPManager:
             else:
                 parts.append(str(item))
         if getattr(result, "structuredContent", None):
-            parts.append(json.dumps(result.structuredContent, ensure_ascii=False))
+            # Many servers duplicate text content in structuredContent.
+            # Only use structured data when there is no human-readable text.
+            if not parts:
+                parts.append(json.dumps(result.structuredContent, ensure_ascii=False))
         return "\n".join(parts).strip()
 
-    def describe(self) -> list[dict[str, str]]:
+    def describe(self) -> list[dict[str, Any]]:
         return [
-            {"server": info.server, "tool": info.name, "name": info.namespaced}
+            {
+                "server": info.server,
+                "tool": info.name,
+                "name": info.namespaced,
+                "requires_permission": info.namespaced in self._permission_tools,
+            }
             for info in self._tools.values()
         ]
 
@@ -213,4 +276,61 @@ class MCPManager:
         self._sessions.clear()
         self._tools.clear()
         self._tool_refs.clear()
+        self._timeouts.clear()
+        self._permission_tools.clear()
+        self._errors.clear()
         self._connected = False
+
+
+class MCPPool:
+    """Combine the global mcp.json manager with per-ACP-session managers."""
+
+    def __init__(self, managers: list[MCPBackend] | None = None) -> None:
+        self._managers = [manager for manager in managers or [] if manager is not None]
+
+    def add(self, manager: MCPBackend) -> None:
+        self._managers.append(manager)
+
+    @property
+    def errors(self) -> list[str]:
+        result: list[str] = []
+        for manager in self._managers:
+            result.extend(manager.errors)
+        return result
+
+    def tools_for_llm(self) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        result: list[dict[str, Any]] = []
+        for manager in self._managers:
+            for tool in manager.tools_for_llm():
+                name = tool["function"]["name"]
+                if name in seen:
+                    log.warning("Инструмент %s уже предоставлен другим MCP-сервером", name)
+                    continue
+                seen.add(name)
+                result.append(tool)
+        return result
+
+    def tool_info(self, namespaced: str) -> ToolInfo | None:
+        for manager in self._managers:
+            info = manager.tool_info(namespaced)
+            if info is not None:
+                return info
+        return None
+
+    def requires_permission(self, namespaced: str) -> bool:
+        return any(manager.requires_permission(namespaced) for manager in self._managers)
+
+    async def call_tool(self, namespaced: str, arguments: dict[str, Any]) -> ToolResult:
+        for manager in self._managers:
+            if manager.tool_info(namespaced) is not None:
+                return await manager.call_tool(namespaced, arguments)
+        return ToolResult(False, "", f"Неизвестный инструмент: {namespaced}")
+
+    def describe(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for manager in self._managers:
+            describe = getattr(manager, "describe", None)
+            if describe is not None:
+                result.extend(describe())
+        return result

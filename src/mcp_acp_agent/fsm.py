@@ -1,6 +1,6 @@
 """The only custom logic: a bounded FSM around LLM tool calling.
 
-SELECT -> EXECUTE -> OBSERVE -> SELECT ... -> GROUND -> ANSWER -> DONE
+SELECT -> EXECUTE -> OBSERVE -> SELECT ... -> GROUND -> ANSWER -> VERIFY -> DONE
 Any state may end in NO_DATA or ERROR.
 """
 
@@ -14,8 +14,15 @@ from typing import Any
 
 from .config import Settings
 from .llm import LLMClient, Reply, ToolCall
-from .mcp import MCPManager, ToolResult
-from .prompts import ANSWER_SYSTEM_PROMPT, SYSTEM_PROMPT, answer_user_prompt
+from .mcp import MCPBackend, ToolResult
+from .prompts import (
+    ANSWER_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    VERIFY_SYSTEM_PROMPT,
+    answer_user_prompt,
+    prior_evidence_text,
+    verify_user_prompt,
+)
 from .state import (
     TERMINAL,
     AgentState,
@@ -41,7 +48,7 @@ PermissionFn = Callable[[ToolCallRecord], Awaitable[bool]]
 class AgentRunner:
     """Runs one prompt turn; conversation history is supplied by the caller."""
 
-    def __init__(self, llm: LLMClient, mcp: MCPManager, settings: Settings) -> None:
+    def __init__(self, llm: LLMClient, mcp: MCPBackend, settings: Settings) -> None:
         self.llm = llm
         self.mcp = mcp
         self.settings = settings
@@ -52,20 +59,32 @@ class AgentRunner:
         question: str,
         *,
         history: list[dict[str, Any]] | None = None,
+        prior_evidence: list[dict[str, Any]] | None = None,
         emit: EmitFn | None = None,
         permission: PermissionFn | None = None,
     ) -> RunResult:
         emit = emit or _noop
         user_message = {"role": "user", "content": question}
         trimmed = _safe_history(history)[-self.settings.agent_history_messages :]
+        prior = prior_evidence or []
+        prior_text = prior_evidence_text(prior, self.settings.agent_evidence_chars)
+
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        if prior_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "Ранее подтверждённые данные (только контекст):\n" + prior_text,
+                }
+            )
+        messages.extend(trimmed)
+        messages.append(user_message)
+
         state = AgentState(
             question=question,
             history=trimmed,
-            messages=[
-                {"role": "system", "content": self.system_prompt},
-                *trimmed,
-                user_message,
-            ],
+            prior_evidence=prior,
+            messages=messages,
         )
 
         try:
@@ -81,6 +100,8 @@ class AgentRunner:
                     self._ground(state)
                 elif state.phase is Phase.ANSWER:
                     await self._answer(state, emit)
+                elif state.phase is Phase.VERIFY:
+                    await self._verify(state, emit)
                 else:
                     raise RuntimeError(f"Неизвестная фаза: {state.phase}")
         except Exception as exc:
@@ -97,7 +118,7 @@ class AgentRunner:
         tools = self.mcp.tools_for_llm()
         if not tools:
             state.phase = Phase.NO_DATA
-            state.reason = "Нет доступных MCP-инструментов"
+            state.reason = self._no_tools_reason()
             return
 
         has_evidence = bool(state.evidence)
@@ -116,6 +137,13 @@ class AgentRunner:
         else:
             state.reason = "Модель не вызвала инструменты, а данных для ответа нет"
             state.phase = Phase.NO_DATA
+
+    def _no_tools_reason(self) -> str:
+        reason = "Нет доступных MCP-инструментов"
+        errors = self.mcp.errors
+        if errors:
+            reason += ". Ошибки MCP: " + "; ".join(errors)
+        return reason
 
     def _record_call(self, call: ToolCall) -> ToolCallRecord:
         info = self.mcp.tool_info(call.name)
@@ -197,30 +225,81 @@ class AgentRunner:
         state.phase = Phase.ANSWER
 
     async def _answer(self, state: AgentState, emit: EmitFn) -> None:
+        evidence = self._evidence_text(state)
+        prior = prior_evidence_text(state.prior_evidence, self.settings.agent_evidence_chars)
+
         if state.draft:
             answer = state.draft
-            for chunk in _chunks(answer):
-                await emit(TextEvent(chunk))
         else:
-            evidence = self._evidence_text(state)
-            messages = [
-                {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
-                *state.history,
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": ANSWER_SYSTEM_PROMPT}
+            ]
+            if state.repair_feedback:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "Предыдущая попытка ответа содержала неподтверждённые утверждения. "
+                            f"Исправь: {state.repair_feedback}"
+                        ),
+                    }
+                )
+            messages.extend(state.history)
+            messages.append(
                 {
                     "role": "user",
-                    "content": answer_user_prompt(state.question, evidence),
-                },
-            ]
-            parts: list[str] = []
-            async for delta in self.llm.stream(messages):
-                parts.append(delta)
-                await emit(TextEvent(delta))
-            answer = "".join(parts).strip()
+                    "content": answer_user_prompt(state.question, evidence, prior),
+                }
+            )
+            reply = await self.llm.chat(messages, [])
+            answer = (reply.content or "").strip()
 
-        if not answer.strip():
+        if not answer:
             answer = "В предоставленных данных нет ответа."
-            await emit(TextEvent(answer))
         state.final_answer = answer
+
+        if self.settings.agent_verify_answers:
+            state.phase = Phase.VERIFY
+        else:
+            await self._emit_answer(answer, state, emit)
+
+    async def _verify(self, state: AgentState, emit: EmitFn) -> None:
+        answer = state.final_answer or ""
+        evidence = self._evidence_text(state)
+        prior = prior_evidence_text(state.prior_evidence, self.settings.agent_evidence_chars)
+        messages = [
+            {"role": "system", "content": VERIFY_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": verify_user_prompt(state.question, evidence, answer, prior),
+            },
+        ]
+        reply = await self.llm.chat(messages, [])
+        verdict = (reply.content or "").strip()
+        upper = verdict.upper()
+
+        if upper.startswith("GROUNDED") and not upper.startswith("NOT_GROUNDED"):
+            await self._emit_answer(answer, state, emit)
+            return
+
+        if upper.startswith("NOT_GROUNDED"):
+            feedback = verdict.split(":", 1)[-1].strip() or verdict
+        else:
+            feedback = f"Проверяющий не дал однозначного вердикта: {verdict[:300]}"
+
+        if state.verify_attempts < self.settings.agent_verify_max_retries:
+            state.verify_attempts += 1
+            state.repair_feedback = feedback
+            state.draft = None
+            state.phase = Phase.ANSWER
+            return
+
+        state.phase = Phase.NO_DATA
+        state.reason = f"Ответ не подтверждён данными: {feedback}"
+
+    async def _emit_answer(self, answer: str, state: AgentState, emit: EmitFn) -> None:
+        for chunk in _chunks(answer):
+            await emit(TextEvent(chunk))
         state.phase = Phase.DONE
 
     # --- helpers ---------------------------------------------------------
@@ -236,6 +315,22 @@ class AgentRunner:
             )
         text = "\n\n".join(parts)
         return text[: self.settings.agent_max_evidence_chars]
+
+    def _evidence_items(self, state: AgentState) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for record in state.evidence:
+            result = record.result
+            text = result.text if result else ""
+            if len(text) > self.settings.agent_evidence_chars:
+                text = text[: self.settings.agent_evidence_chars] + "…"
+            items.append(
+                {
+                    "tool": f"{record.server}.{record.tool}",
+                    "arguments": record.arguments,
+                    "result": text,
+                }
+            )
+        return items
 
     async def _result(
         self, state: AgentState, user_message: dict[str, Any], emit: EmitFn
@@ -259,6 +354,7 @@ class AgentRunner:
             answer=answer,
             phase=state.phase,
             calls=state.calls,
+            evidence=self._evidence_items(state),
             user_message=user_message,
             assistant_message={"role": "assistant", "content": answer},
         )

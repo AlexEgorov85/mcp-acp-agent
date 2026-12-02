@@ -4,7 +4,6 @@ from acp.schema import TextContentBlock
 
 from mcp_acp_agent.acp import ACPAgent
 from mcp_acp_agent.config import Settings
-from mcp_acp_agent.fsm import AgentRunner
 from mcp_acp_agent.llm import Reply, ToolCall
 from mcp_acp_agent.mcp import ToolInfo, ToolResult
 from mcp_acp_agent.sessions import SessionStore
@@ -15,8 +14,10 @@ class FakeLLM:
         self.replies = [
             Reply(None, [ToolCall("c1", "srv__echo", {"turn": 1}, '{"turn":1}')]),
             Reply("Первый ответ", []),
+            Reply("GROUNDED", []),
             Reply(None, [ToolCall("c2", "srv__echo", {"turn": 2}, '{"turn":2}')]),
             Reply("Второй ответ", []),
+            Reply("GROUNDED", []),
         ]
         self.seen = []
 
@@ -47,6 +48,10 @@ class FakeMCP:
     def requires_permission(self, name):
         return False
 
+    @property
+    def errors(self):
+        return []
+
     async def call_tool(self, name, arguments):
         return ToolResult(True, f"data-{arguments.get('turn')}")
 
@@ -71,8 +76,7 @@ def test_acp_new_session_and_continue_history(tmp_path):
         store = SessionStore(tmp_path / "sessions.db")
         await store.initialize()
         llm = FakeLLM()
-        runner = AgentRunner(llm, FakeMCP(), settings())
-        agent = ACPAgent(runner, settings(), store)
+        agent = ACPAgent(llm, settings(), store, FakeMCP())
         client = FakeClient()
         agent.on_connect(client)
 
@@ -94,6 +98,8 @@ def test_acp_new_session_and_continue_history(tmp_path):
             "Первый вопрос",
             "Первый ответ",
         ]
+        assert stored.evidence
+        assert stored.evidence[0]["tool"] == "srv.echo"
 
         second = await agent.prompt(
             new.session_id, [TextContentBlock(text="Второй вопрос")]
@@ -101,7 +107,11 @@ def test_acp_new_session_and_continue_history(tmp_path):
         assert second.stop_reason == "end_turn"
 
         # The second turn must see the first turn as history.
-        second_messages = llm.seen[2]
+        second_messages = next(
+            messages
+            for messages in llm.seen
+            if any(m.get("content") == "Второй вопрос" for m in messages)
+        )
         contents = [m["content"] for m in second_messages]
         assert "Первый вопрос" in contents
         assert "Первый ответ" in contents
@@ -122,8 +132,7 @@ def test_acp_new_session_is_isolated(tmp_path):
     async def scenario():
         store = SessionStore(tmp_path / "sessions.db")
         await store.initialize()
-        runner = AgentRunner(FakeLLM(), FakeMCP(), settings())
-        agent = ACPAgent(runner, settings(), store)
+        agent = ACPAgent(FakeLLM(), settings(), store, FakeMCP())
         agent.on_connect(FakeClient())
 
         first = await agent.new_session(cwd=str(tmp_path))

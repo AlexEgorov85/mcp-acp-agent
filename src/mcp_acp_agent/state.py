@@ -16,6 +16,7 @@ class Phase(str, Enum):
     OBSERVE = "observe"      # results are appended, decide whether to continue
     GROUND = "ground"        # deterministic evidence gate
     ANSWER = "answer"        # final answer, only from evidence
+    VERIFY = "verify"        # strict check: every claim is supported by evidence
     DONE = "done"
     NO_DATA = "no_data"
     ERROR = "error"
@@ -44,6 +45,7 @@ class AgentState:
     question: str
     messages: list[dict[str, Any]]
     history: list[dict[str, Any]] = field(default_factory=list)
+    prior_evidence: list[dict[str, Any]] = field(default_factory=list)
     phase: Phase = Phase.SELECT
     step: int = 0
     pending: list[ToolCallRecord] = field(default_factory=list)
@@ -52,6 +54,8 @@ class AgentState:
     final_answer: str | None = None
     reason: str | None = None
     error: str | None = None
+    verify_attempts: int = 0
+    repair_feedback: str | None = None
 
     @property
     def evidence(self) -> list[ToolCallRecord]:
@@ -122,6 +126,7 @@ class RunResult:
     answer: str
     phase: Phase
     calls: list[ToolCallRecord]
+    evidence: list[dict[str, Any]]
     user_message: dict[str, Any]
     assistant_message: dict[str, Any]
 

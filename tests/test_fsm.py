@@ -46,6 +46,10 @@ class FakeMCP:
     def requires_permission(self, name):
         return False
 
+    @property
+    def errors(self):
+        return []
+
     async def call_tool(self, name, arguments):
         self.calls.append((name, arguments))
         return self.result
@@ -60,6 +64,7 @@ def test_tool_then_answer():
         [
             Reply(None, [ToolCall("c1", "srv__echo", {"q": "x"}, '{"q":"x"}')]),
             Reply("Ответ: 42", []),
+            Reply("GROUNDED", []),
         ]
     )
     mcp = FakeMCP()
@@ -100,6 +105,7 @@ def test_history_is_passed_to_llm():
         [
             Reply(None, [ToolCall("c1", "srv__echo", {}, "{}")]),
             Reply("ok", []),
+            Reply("GROUNDED", []),
         ]
     )
     runner = AgentRunner(llm, FakeMCP(), settings())
@@ -131,3 +137,56 @@ def test_tool_name_is_openai_safe():
     name = make_tool_name("my server", "very/long tool name " + "x" * 100)
     assert len(name) <= 64
     assert all(ch.isalnum() or ch in "_-" for ch in name)
+
+
+def test_verifier_rejects_ungrounded_and_repairs():
+    llm = FakeLLM(
+        [
+            Reply(None, [ToolCall("c1", "srv__echo", {}, "{}")]),
+            Reply("Неподтверждённое утверждение", []),
+            Reply("NOT_GROUNDED: утверждение не найдено в данных", []),
+            Reply("Исправленный ответ: 42", []),
+            Reply("GROUNDED", []),
+        ]
+    )
+    runner = AgentRunner(llm, FakeMCP(), settings(agent_verify_max_retries=1))
+    result = asyncio.run(runner.run("Сколько?"))
+    assert result.phase is Phase.DONE
+    assert result.answer == "Исправленный ответ: 42"
+
+
+def test_verifier_failure_returns_no_data():
+    llm = FakeLLM(
+        [
+            Reply(None, [ToolCall("c1", "srv__echo", {}, "{}")]),
+            Reply("Плохой ответ", []),
+            Reply("NOT_GROUNDED: нет данных", []),
+            Reply("Ещё плохой ответ", []),
+            Reply("NOT_GROUNDED: снова нет данных", []),
+        ]
+    )
+    runner = AgentRunner(llm, FakeMCP(), settings(agent_verify_max_retries=1))
+    result = asyncio.run(runner.run("Сколько?"))
+    assert result.phase is Phase.NO_DATA
+    assert "не подтверждён" in result.answer
+
+
+def test_prior_evidence_is_added_to_context():
+    llm = FakeLLM(
+        [
+            Reply(None, [ToolCall("c1", "srv__echo", {}, "{}")]),
+            Reply("ok", []),
+            Reply("GROUNDED", []),
+        ]
+    )
+    runner = AgentRunner(llm, FakeMCP(), settings())
+    asyncio.run(
+        runner.run(
+            "А подробнее?",
+            prior_evidence=[{"tool": "srv.echo", "result": "ранее найденное значение"}],
+        )
+    )
+    first_messages, _ = llm.seen[0]
+    text = "\n".join(str(m.get("content", "")) for m in first_messages)
+    assert "ранее найденное значение" in text
+    assert "Ранее подтверждённые данные" in text

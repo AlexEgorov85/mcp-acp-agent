@@ -22,6 +22,7 @@ class Session:
     session_id: str
     cwd: str
     history: list[dict[str, Any]] = field(default_factory=list)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
     title: str | None = None
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
@@ -29,6 +30,14 @@ class Session:
     def trim(self, max_messages: int) -> None:
         if max_messages > 0 and len(self.history) > max_messages:
             self.history = self.history[-max_messages:]
+
+    def trim_evidence(self, max_turns: int, max_chars: int = 1000) -> None:
+        if max_turns > 0:
+            self.evidence = self.evidence[-max_turns:]
+        for item in self.evidence:
+            result = str(item.get("result", ""))
+            if len(result) > max_chars:
+                item["result"] = result[:max_chars] + "…"
 
     def touch(self) -> None:
         self.updated_at = _now()
@@ -72,10 +81,18 @@ class SessionStore:
                     title TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    history TEXT NOT NULL
+                    history TEXT NOT NULL,
+                    evidence TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
+            columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "evidence" not in columns:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'"
+                )
 
     async def create(self, cwd: str, title: str | None = None) -> Session:
         session = Session(session_id=uuid4().hex, cwd=cwd, title=title)
@@ -102,13 +119,14 @@ class SessionStore:
             conn.execute(
                 """
                 INSERT INTO sessions
-                    (session_id, cwd, title, created_at, updated_at, history)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (session_id, cwd, title, created_at, updated_at, history, evidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     cwd = excluded.cwd,
                     title = excluded.title,
                     updated_at = excluded.updated_at,
-                    history = excluded.history
+                    history = excluded.history,
+                    evidence = excluded.evidence
                 """,
                 (
                     session.session_id,
@@ -117,6 +135,7 @@ class SessionStore:
                     session.created_at,
                     session.updated_at,
                     json.dumps(session.history, ensure_ascii=False),
+                    json.dumps(session.evidence, ensure_ascii=False),
                 ),
             )
 
@@ -155,6 +174,7 @@ class SessionStore:
             session_id=uuid4().hex,
             cwd=cwd,
             history=[dict(message) for message in source.history],
+            evidence=[dict(item) for item in source.evidence],
             title=title,
         )
         await self.save(child)
@@ -162,6 +182,7 @@ class SessionStore:
 
 
 def _row_to_session(row: sqlite3.Row) -> Session:
+    keys = row.keys()
     return Session(
         session_id=row["session_id"],
         cwd=row["cwd"],
@@ -169,4 +190,5 @@ def _row_to_session(row: sqlite3.Row) -> Session:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         history=json.loads(row["history"]),
+        evidence=json.loads(row["evidence"]) if "evidence" in keys else [],
     )
