@@ -94,8 +94,7 @@ copy config.example.json config.json
     "evidence_chars": 1000,
     "verify_answers": true,
     "verify_max_retries": 1,
-    "prompts_dir": "prompts",
-    "prompts_version": "v1.0.0"
+    "prompts_dir": "prompts"
   },
   "mcp": {
     "roots": ["."],
@@ -144,28 +143,35 @@ MCP_CORP_TOKEN=...
 
 ## Промпты и версии
 
-Все промпты лежат в Markdown-файлах в `prompts/<version>/`:
+Все промпты лежат в Markdown-файлах в `prompts/`:
 
 ```
 prompts/
-└── v1.0.0/
-    ├── system.md
-    ├── answer_system.md
-    ├── verify_system.md
-    ├── answer_user.md
-    └── verify_user.md
+├── README.md
+├── system.md
+├── answer_system.md
+├── verify_system.md
+├── answer_user.md
+└── verify_user.md
 ```
 
-Версия выбирается в `config.json`:
+Версия указывается в начале каждого файла:
+
+```markdown
+<!-- version: 1.0.0 -->
+```
+
+Все пять файлов должны иметь одинаковую версию. Версия читается из промптов; отдельного `prompts_version` в конфиге нет. История версий — в git.
+
+В `config.json`:
 
 ```json
 "agent": {
-  "prompts_dir": "prompts",
-  "prompts_version": "v1.0.0"
+  "prompts_dir": "prompts"
 }
 ```
 
-Версия агента — `0.1.0` (`--version`, логи, ACP `agentInfo`). Версия промптов передаётся в `RunResult`, логи и ACP `agentInfo.title`. Если папка версии или файл отсутствует — агент падает при инициализации; fallback-промптов нет. Подробности — в `prompts/README.md`.
+Версия агента — `0.1.0` (`--version`, логи, ACP `agentInfo`). Версия промптов передаётся в `RunResult`, логи и ACP `agentInfo.title`. Если файл отсутствует, версия не указана или версии различаются — агент падает при инициализации; fallback-промптов нет. Подробности — в `prompts/README.md`.
 
 `requiresPermission`:
 

@@ -49,6 +49,7 @@ from .config import McpConfig, McpServerConfig, Settings
 from .fsm import AgentRunner
 from .llm import LLMClient
 from .mcp import MCPBackend, MCPManager, MCPPool
+from .prompts import load_prompt_library
 from .sessions import Session, SessionStore
 from .state import (
     DoneEvent,
@@ -87,6 +88,7 @@ class ACPAgent(Agent):
         self._llm = llm
         self._settings = settings
         self._store = store
+        self._prompts = load_prompt_library(settings.agent_prompts_dir)
         self._global_mcp = (
             global_mcp if isinstance(global_mcp, MCPPool) else MCPPool([global_mcp])
         )
@@ -118,7 +120,7 @@ class ACPAgent(Agent):
             agent_capabilities=capabilities,
             agent_info=Implementation(
                 name="mcp-acp-agent",
-                title=f"prompts {self._settings.agent_prompts_version}",
+                title=f"prompts {self._prompts.version}",
                 version=__version__,
             ),
         )

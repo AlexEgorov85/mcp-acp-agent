@@ -47,15 +47,13 @@ class AgentRunner:
         self.llm = llm
         self.mcp = mcp
         self.settings = settings
-        self.prompts = load_prompt_library(
-            settings.agent_prompts_dir, settings.agent_prompts_version
-        )
+        self.prompts = load_prompt_library(settings.agent_prompts_dir)
         self.system_prompt = settings.agent_system_prompt or self.prompts.system
         log.info(
             "Agent %s, prompts %s (%s)",
             __version__,
             self.prompts.version,
-            self.prompts.root,
+            self.prompts.directory,
         )
 
     async def run(

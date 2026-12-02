@@ -1,3 +1,5 @@
+<!-- version: 1.0.0 -->
+
 Вопрос:
 ${question}${prior_block}
 

@@ -17,6 +17,7 @@ from .config import Settings, default_config_path, load_app_config
 from .fsm import AgentRunner
 from .llm import LLMClient
 from .mcp import MCPManager
+from .prompts import load_prompt_library
 from .sessions import Session, SessionStore
 from .state import (
     DoneEvent,
@@ -89,8 +90,9 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         settings = settings.model_copy(update=overrides)
 
     logging.getLogger().setLevel(settings.log_level.upper())
+    prompts = load_prompt_library(settings.agent_prompts_dir)
     print(
-        f"Agent v{__version__} | prompts {settings.agent_prompts_version}",
+        f"Agent v{__version__} | prompts {prompts.version}",
         file=sys.stderr,
     )
 
