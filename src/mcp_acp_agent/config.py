@@ -13,8 +13,8 @@ class McpServerConfig(BaseModel):
 
     requiresPermission:
       - True  -> ask before every tool call;
-      - False -> never ask;
-      - None  -> ask for tools that are not explicitly marked read-only.
+      - False -> never ask (an explicit operator trust decision);
+      - None  -> ask for every tool. MCP annotations are not trusted by default.
     """
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -25,6 +25,7 @@ class McpServerConfig(BaseModel):
     cwd: str | None = None
     url: str | None = None
     headers: dict[str, str] | None = None
+    transport_type: str | None = Field(default=None, alias="transport")
     enabled: bool = True
     allowed_tools: set[str] | None = Field(default=None, alias="allowedTools")
     requires_permission: bool | None = Field(default=None, alias="requiresPermission")
@@ -32,11 +33,20 @@ class McpServerConfig(BaseModel):
 
     @property
     def transport(self) -> str:
+        value = (self.transport_type or "").lower().replace("_", "-")
+        if value in ("sse",):
+            return "sse"
+        if value in ("http", "streamable-http", "streamable"):
+            return "http"
+        if value in ("stdio",):
+            return "stdio"
+        if value:
+            raise ValueError(f"Unsupported MCP transport: {self.transport_type!r}")
         if self.url:
             return "http"
         if self.command:
             return "stdio"
-        raise ValueError("MCP server requires either 'command' (stdio) or 'url' (http)")
+        raise ValueError("MCP server requires either 'command' (stdio) or 'url' (http/sse)")
 
 
 class McpConfig(BaseModel):

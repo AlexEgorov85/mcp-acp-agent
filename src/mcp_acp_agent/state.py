@@ -62,6 +62,11 @@ class AgentState:
         """Only successful, non-empty tool results may be used in the answer."""
         return [c for c in self.calls if c.result and c.result.ok and c.result.text.strip()]
 
+    @property
+    def has_evidence(self) -> bool:
+        """Current or previously saved evidence is enough to attempt an answer."""
+        return bool(self.evidence or self.prior_evidence)
+
 
 # --- Events (used by CLI and ACP adapter) ---------------------------------
 

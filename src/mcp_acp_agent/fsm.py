@@ -117,11 +117,14 @@ class AgentRunner:
     async def _select(self, state: AgentState) -> None:
         tools = self.mcp.tools_for_llm()
         if not tools:
-            state.phase = Phase.NO_DATA
-            state.reason = self._no_tools_reason()
+            if state.has_evidence:
+                state.phase = Phase.GROUND
+            else:
+                state.phase = Phase.NO_DATA
+                state.reason = self._no_tools_reason()
             return
 
-        has_evidence = bool(state.evidence)
+        has_evidence = state.has_evidence
         tool_choice = "auto" if has_evidence else (
             "required" if self.settings.agent_require_tool_use else "auto"
         )
@@ -218,7 +221,7 @@ class AgentRunner:
         )
 
     def _ground(self, state: AgentState) -> None:
-        if not state.evidence:
+        if not state.has_evidence:
             state.phase = Phase.NO_DATA
             state.reason = "MCP-инструменты не вернули данных"
             return
@@ -276,13 +279,13 @@ class AgentRunner:
         ]
         reply = await self.llm.chat(messages, [])
         verdict = (reply.content or "").strip()
-        upper = verdict.upper()
+        normalized = verdict.strip("`").strip().upper()
 
-        if upper.startswith("GROUNDED") and not upper.startswith("NOT_GROUNDED"):
+        if normalized == "GROUNDED":
             await self._emit_answer(answer, state, emit)
             return
 
-        if upper.startswith("NOT_GROUNDED"):
+        if normalized.startswith("NOT_GROUNDED"):
             feedback = verdict.split(":", 1)[-1].strip() or verdict
         else:
             feedback = f"Проверяющий не дал однозначного вердикта: {verdict[:300]}"

@@ -68,3 +68,24 @@ def test_clean_schema_removes_unsupported_keys():
     assert "$schema" not in cleaned
     assert "$id" not in cleaned
     assert cleaned["properties"] == {}
+
+
+def test_empty_allowed_tools_denies_everything():
+    server = Path(__file__).with_name("mcp_echo_server.py")
+    config = McpConfig(
+        servers={
+            "echo": McpServerConfig(
+                command=sys.executable,
+                args=[str(server)],
+                timeout=20,
+                allowed_tools=set(),
+                requires_permission=False,
+            )
+        }
+    )
+
+    async def scenario():
+        async with MCPManager(config) as mcp:
+            assert mcp.tools_for_llm() == []
+
+    asyncio.run(scenario())

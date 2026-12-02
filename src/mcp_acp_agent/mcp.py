@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from mcp import ClientSession, StdioServerParameters
+from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
@@ -68,16 +69,6 @@ def clean_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
     if result.get("type") == "object":
         result.setdefault("properties", {})
     return result
-
-
-def _is_read_only(tool: Any) -> bool:
-    annotations = getattr(tool, "annotations", None)
-    if annotations is None:
-        return False
-    value = getattr(annotations, "readOnlyHint", None)
-    if value is None:
-        value = getattr(annotations, "read_only_hint", None)
-    return bool(value)
 
 
 def make_tool_name(server: str, tool: str) -> str:
@@ -136,7 +127,8 @@ class MCPManager:
                 log.exception("Не удалось подключить MCP-сервер %s", server_name)
 
     async def _connect_server(self, server_name: str, cfg: McpServerConfig) -> None:
-        if cfg.transport == "stdio":
+        transport = cfg.transport
+        if transport == "stdio":
             params = StdioServerParameters(
                 command=cfg.command or "",
                 args=cfg.args,
@@ -144,6 +136,10 @@ class MCPManager:
                 cwd=cfg.cwd,
             )
             read, write = await self._stack.enter_async_context(stdio_client(params))
+        elif transport == "sse":
+            read, write = await self._stack.enter_async_context(
+                sse_client(cfg.url or "", headers=cfg.headers, timeout=cfg.timeout)
+            )
         else:
             read, write, _ = await self._stack.enter_async_context(
                 streamablehttp_client(cfg.url or "", headers=cfg.headers, timeout=cfg.timeout)
@@ -162,7 +158,7 @@ class MCPManager:
         while True:
             result = await session.list_tools(cursor=cursor)
             for tool in result.tools:
-                if cfg.allowed_tools and tool.name not in cfg.allowed_tools:
+                if cfg.allowed_tools is not None and tool.name not in cfg.allowed_tools:
                     continue
                 namespaced = make_tool_name(server_name, tool.name)
                 if namespaced in self._tools:
@@ -185,12 +181,9 @@ class MCPManager:
 
     @staticmethod
     def _tool_requires_permission(cfg: McpServerConfig, tool: Any) -> bool:
-        if cfg.requires_permission is True:
-            return True
-        if cfg.requires_permission is False:
-            return False
-        # Default: read-only tools are safe; everything else needs confirmation.
-        return not _is_read_only(tool)
+        # MCP annotations come from the server and are untrusted. Only an explicit
+        # operator decision (requiresPermission: false) disables confirmation.
+        return cfg.requires_permission is not False
 
     # --- API for the FSM -------------------------------------------------
 

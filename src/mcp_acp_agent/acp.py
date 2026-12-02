@@ -68,7 +68,7 @@ log = logging.getLogger(__name__)
 class _SessionState:
     session: Session
     task: asyncio.Task[Any] | None = None
-    mcp: MCPManager | None = None
+    mcp_configs: dict[str, McpServerConfig] | None = None
 
 
 class ACPAgent(Agent):
@@ -123,9 +123,8 @@ class ACPAgent(Agent):
         **kwargs: Any,
     ) -> NewSessionResponse:
         session = await self._store.create(cwd=cwd)
-        state = _SessionState(session)
-        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
-        self._sessions[session.session_id] = state
+        state = _SessionState(session, mcp_configs=self._session_configs(mcp_servers, cwd))
+        await self._put_session(session.session_id, state)
         return NewSessionResponse(session_id=session.session_id)
 
     async def load_session(
@@ -138,9 +137,9 @@ class ACPAgent(Agent):
         session = await self._store.get(session_id)
         if session is None:
             return None
-        state = _SessionState(session)
-        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
-        self._sessions[session_id] = state
+        await self._drop_session(session_id)
+        state = _SessionState(session, mcp_configs=self._session_configs(mcp_servers, cwd))
+        await self._put_session(session_id, state)
         # ACP expects the agent to replay the conversation to the client.
         for message in session.history:
             await self._replay(session_id, message)
@@ -156,9 +155,9 @@ class ACPAgent(Agent):
         session = await self._store.get(session_id)
         if session is None:
             raise ValueError(f"Сессия не найдена: {session_id}")
-        state = _SessionState(session)
-        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
-        self._sessions[session_id] = state
+        await self._drop_session(session_id)
+        state = _SessionState(session, mcp_configs=self._session_configs(mcp_servers, cwd))
+        await self._put_session(session_id, state)
         return ResumeSessionResponse()
 
     async def fork_session(
@@ -171,9 +170,8 @@ class ACPAgent(Agent):
         child = await self._store.fork(session_id, cwd)
         if child is None:
             raise ValueError(f"Сессия не найдена: {session_id}")
-        state = _SessionState(child)
-        state.mcp = await self._connect_session_mcp(mcp_servers, cwd)
-        self._sessions[child.session_id] = state
+        state = _SessionState(child, mcp_configs=self._session_configs(mcp_servers, cwd))
+        await self._put_session(child.session_id, state)
         return ForkSessionResponse(session_id=child.session_id)
 
     async def list_sessions(
@@ -219,8 +217,14 @@ class ACPAgent(Agent):
 
         task = asyncio.current_task()
         state.task = task
-        runner = self._runner_for(state)
+        session_mcp: MCPManager | None = None
         try:
+            if state.mcp_configs:
+                session_mcp = await self._open_session_mcp(state.mcp_configs)
+            managers: list[MCPBackend] = [self._global_mcp]
+            if session_mcp is not None:
+                managers.append(session_mcp)
+            runner = AgentRunner(self._llm, MCPPool(managers), self._settings)
             result = await runner.run(
                 question,
                 history=state.session.history,
@@ -230,7 +234,12 @@ class ACPAgent(Agent):
             )
         except asyncio.CancelledError:
             return PromptResponse(stop_reason="cancelled")
+        except Exception as exc:
+            await self._send_text(session_id, f"Ошибка MCP: {exc}")
+            return PromptResponse(stop_reason="refusal")
         finally:
+            if session_mcp is not None:
+                await session_mcp.close()
             state.task = None
 
         self._remember(state.session, result)
@@ -244,20 +253,25 @@ class ACPAgent(Agent):
         if state and state.task and not state.task.done():
             state.task.cancel()
 
+    async def aclose(self) -> None:
+        """Close all per-session MCP managers when the ACP process exits."""
+        for state in list(self._sessions.values()):
+            await self._stop_session(state)
+        self._sessions.clear()
+
     # --- session helpers ------------------------------------------------
 
-    def _runner_for(self, state: _SessionState) -> AgentRunner:
-        managers: list[MCPBackend] = [self._global_mcp]
-        if state.mcp is not None:
-            managers.append(state.mcp)
-        return AgentRunner(self._llm, MCPPool(managers), self._settings)
-
-    async def _connect_session_mcp(
+    def _session_configs(
         self, mcp_servers: list[Any] | None, cwd: str
-    ) -> MCPManager | None:
+    ) -> dict[str, McpServerConfig] | None:
         configs = _acp_servers_to_configs(mcp_servers, cwd)
-        if not configs:
-            return None
+        if mcp_servers and not configs:
+            raise ValueError("ACP MCP servers: ни один сервер не поддерживается")
+        return configs or None
+
+    async def _open_session_mcp(
+        self, configs: dict[str, McpServerConfig]
+    ) -> MCPManager:
         manager = MCPManager(
             McpConfig(servers=configs),
             max_result_chars=self._settings.agent_max_tool_result_chars,
@@ -274,9 +288,17 @@ class ACPAgent(Agent):
             return
         if state.task and not state.task.done():
             state.task.cancel()
-        if state.mcp is not None:
-            await state.mcp.close()
-            state.mcp = None
+
+    async def _put_session(self, session_id: str, state: _SessionState) -> None:
+        old = self._sessions.get(session_id)
+        if old is not None and old is not state:
+            await self._stop_session(old)
+        self._sessions[session_id] = state
+
+    async def _drop_session(self, session_id: str) -> None:
+        old = self._sessions.pop(session_id, None)
+        if old is not None:
+            await self._stop_session(old)
 
     async def _restore(self, session_id: str) -> _SessionState | None:
         session = await self._store.get(session_id)
@@ -405,7 +427,12 @@ def _acp_servers_to_configs(
                 str(item.name): str(getattr(item, "value", ""))
                 for item in (getattr(server, "headers", None) or [])
             }
-            result[name] = McpServerConfig(url=str(url), headers=headers or None)
+            transport_type = "sse" if getattr(server, "type", None) == "sse" else "http"
+            result[name] = McpServerConfig(
+                url=str(url),
+                headers=headers or None,
+                transport_type=transport_type,
+            )
         else:
             log.warning(
                 "ACP MCP server %s (%s) не поддерживается",
@@ -430,4 +457,8 @@ async def serve(
     global_mcp: MCPBackend,
 ) -> None:
     """Run ACP agent over stdio until the client closes the connection."""
-    await run_agent(ACPAgent(llm, settings, store, global_mcp))
+    agent = ACPAgent(llm, settings, store, global_mcp)
+    try:
+        await run_agent(agent)
+    finally:
+        await agent.aclose()

@@ -190,3 +190,54 @@ def test_prior_evidence_is_added_to_context():
     text = "\n".join(str(m.get("content", "")) for m in first_messages)
     assert "ранее найденное значение" in text
     assert "Ранее подтверждённые данные" in text
+
+
+def test_prior_evidence_answers_without_tools():
+    llm = FakeLLM(
+        [
+            Reply("Ответ по прошлым данным", []),
+            Reply("GROUNDED", []),
+        ]
+    )
+    runner = AgentRunner(llm, FakeMCP(tools=False), settings())
+    result = asyncio.run(
+        runner.run(
+            "Уточни прошлый ответ",
+            prior_evidence=[{"tool": "srv.echo", "result": "42"}],
+        )
+    )
+    assert result.phase is Phase.DONE
+    assert result.answer == "Ответ по прошлым данным"
+
+
+def test_prior_evidence_uses_auto_tool_choice():
+    llm = FakeLLM(
+        [
+            Reply("Ответ по прошлым данным", []),
+            Reply("GROUNDED", []),
+        ]
+    )
+    runner = AgentRunner(llm, FakeMCP(), settings())
+    asyncio.run(
+        runner.run(
+            "Уточни",
+            prior_evidence=[{"tool": "srv.echo", "result": "42"}],
+        )
+    )
+    assert llm.seen[0][1] == "auto"
+
+
+def test_verifier_requires_exact_grounded_verdict():
+    llm = FakeLLM(
+        [
+            Reply(None, [ToolCall("c1", "srv__echo", {}, "{}")]),
+            Reply("Ответ", []),
+            Reply("GROUNDED because I think so", []),
+            Reply("Исправленный ответ", []),
+            Reply("GROUNDED", []),
+        ]
+    )
+    runner = AgentRunner(llm, FakeMCP(), settings(agent_verify_max_retries=1))
+    result = asyncio.run(runner.run("Сколько?"))
+    assert result.phase is Phase.DONE
+    assert result.answer == "Исправленный ответ"

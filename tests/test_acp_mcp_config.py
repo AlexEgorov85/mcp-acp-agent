@@ -2,10 +2,18 @@ import asyncio
 import sys
 from pathlib import Path
 
-from acp.schema import HttpMcpServer, McpServerStdio
+from acp.schema import (
+    AllowedOutcome,
+    HttpMcpServer,
+    McpServerStdio,
+    RequestPermissionResponse,
+    SseMcpServer,
+    TextContentBlock,
+)
 
 from mcp_acp_agent.acp import ACPAgent, _acp_servers_to_configs
 from mcp_acp_agent.config import Settings
+from mcp_acp_agent.llm import Reply, ToolCall
 from mcp_acp_agent.mcp import ToolResult
 from mcp_acp_agent.sessions import SessionStore
 
@@ -13,6 +21,18 @@ from mcp_acp_agent.sessions import SessionStore
 class NoopLLM:
     async def chat(self, messages, tools, *, tool_choice="auto"):
         raise AssertionError("LLM must not be called in this test")
+
+
+class ScriptedLLM:
+    def __init__(self):
+        self.replies = [
+            Reply(None, [ToolCall("c1", "echo__echo", {"text": "hello"}, '{"text":"hello"}')]),
+            Reply("echo:hello", []),
+            Reply("GROUNDED", []),
+        ]
+
+    async def chat(self, messages, tools, *, tool_choice="auto"):
+        return self.replies.pop(0)
 
 
 class NoopMCP:
@@ -33,6 +53,17 @@ class NoopMCP:
         return ToolResult(False, "", "no tools")
 
 
+class FakeClient:
+    def __init__(self):
+        self.updates = []
+
+    async def session_update(self, session_id, update, **kwargs):
+        self.updates.append(update)
+
+    async def request_permission(self, session_id, tool_call, options, **kwargs):
+        return RequestPermissionResponse(outcome=AllowedOutcome(option_id="allow"))
+
+
 def settings():
     return Settings(_env_file=None, llm_api_key="test")
 
@@ -50,6 +81,11 @@ def test_acp_stdio_and_http_servers_are_converted():
             url="https://mcp.example.com/mcp",
             headers=[],
         ),
+        SseMcpServer(
+            name="legacy",
+            url="https://mcp.example.com/sse",
+            headers=[],
+        ),
     ]
 
     configs = _acp_servers_to_configs(servers, cwd="/workspace")
@@ -59,9 +95,10 @@ def test_acp_stdio_and_http_servers_are_converted():
     assert configs["echo"].cwd == "/workspace"
     assert configs["corp"].url == "https://mcp.example.com/mcp"
     assert configs["corp"].transport == "http"
+    assert configs["legacy"].transport == "sse"
 
 
-def test_acp_new_session_connects_session_mcp_server(tmp_path):
+def test_acp_new_session_stores_session_mcp_configs(tmp_path):
     async def scenario():
         store = SessionStore(tmp_path / "sessions.db")
         await store.initialize()
@@ -80,11 +117,99 @@ def test_acp_new_session_connects_session_mcp_server(tmp_path):
             ],
         )
         state = agent._sessions[response.session_id]
-        assert state.mcp is not None
-        names = [tool["function"]["name"] for tool in state.mcp.tools_for_llm()]
+        assert state.mcp_configs is not None
+        manager = await agent._open_session_mcp(state.mcp_configs)
+        names = [tool["function"]["name"] for tool in manager.tools_for_llm()]
         assert "echo__echo" in names
+        await manager.close()
 
-        await agent.close_session(response.session_id)
-        assert state.mcp is None
+    asyncio.run(scenario())
+
+
+def test_acp_aclose_clears_sessions(tmp_path):
+    async def scenario():
+        store = SessionStore(tmp_path / "sessions.db")
+        await store.initialize()
+        agent = ACPAgent(NoopLLM(), settings(), store, NoopMCP())
+        server = Path(__file__).with_name("mcp_echo_server.py")
+        await agent.new_session(
+            cwd=str(tmp_path),
+            mcp_servers=[
+                McpServerStdio(
+                    name="echo",
+                    command=sys.executable,
+                    args=[str(server)],
+                    env=[],
+                )
+            ],
+        )
+
+        await agent.aclose()
+        assert agent._sessions == {}
+
+    asyncio.run(scenario())
+
+
+def test_acp_reload_replaces_session_configs(tmp_path):
+    async def scenario():
+        store = SessionStore(tmp_path / "sessions.db")
+        await store.initialize()
+        agent = ACPAgent(NoopLLM(), settings(), store, NoopMCP())
+        server = Path(__file__).with_name("mcp_echo_server.py")
+        servers = [
+            McpServerStdio(
+                name="echo",
+                command=sys.executable,
+                args=[str(server)],
+                env=[],
+            )
+        ]
+
+        response = await agent.new_session(cwd=str(tmp_path), mcp_servers=servers)
+        old_state = agent._sessions[response.session_id]
+        loaded = await agent.load_session(
+            cwd=str(tmp_path), session_id=response.session_id, mcp_servers=servers
+        )
+        assert loaded is not None
+        new_state = agent._sessions[response.session_id]
+        assert new_state is not old_state
+        assert new_state.mcp_configs is not None
+
+        await agent.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_acp_prompt_opens_and_closes_session_mcp(tmp_path):
+    async def scenario():
+        store = SessionStore(tmp_path / "sessions.db")
+        await store.initialize()
+        agent = ACPAgent(ScriptedLLM(), settings(), store, NoopMCP())
+        client = FakeClient()
+        agent.on_connect(client)
+        server = Path(__file__).with_name("mcp_echo_server.py")
+
+        response = await agent.new_session(
+            cwd=str(tmp_path),
+            mcp_servers=[
+                McpServerStdio(
+                    name="echo",
+                    command=sys.executable,
+                    args=[str(server)],
+                    env=[],
+                )
+            ],
+        )
+        prompt_response = await agent.prompt(
+            response.session_id, [TextContentBlock(text="Скажи hello")]
+        )
+        assert prompt_response.stop_reason == "end_turn"
+        stored = await store.get(response.session_id)
+        assert stored is not None
+        assert stored.history[-1]["content"] == "echo:hello"
+        assert any(
+            getattr(update, "session_update", None) == "agent_message_chunk"
+            for update in client.updates
+        )
 
     asyncio.run(scenario())
