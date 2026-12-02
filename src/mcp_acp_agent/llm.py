@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+import mcp.types as types
 from openai import AsyncOpenAI
 
 from .config import Settings
@@ -42,13 +43,22 @@ class LLMClient:
         tools: list[dict[str, Any]],
         *,
         tool_choice: str = "auto",
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        stop: list[str] | None = None,
     ) -> Reply:
         kwargs: dict[str, Any] = {
             "model": self._settings.llm_model,
             "messages": messages,
-            "temperature": self._settings.llm_temperature,
-            "max_tokens": self._settings.llm_max_tokens,
+            "temperature": (
+                self._settings.llm_temperature if temperature is None else temperature
+            ),
+            "max_tokens": (
+                self._settings.llm_max_tokens if max_tokens is None else max_tokens
+            ),
         }
+        if stop:
+            kwargs["stop"] = stop
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
@@ -81,6 +91,62 @@ class LLMClient:
                 )
             )
         return Reply(content=message.content, tool_calls=calls)
+
+    async def sample_mcp(self, _context: Any, params: types.CreateMessageRequestParams):
+        """Handle MCP sampling/createMessage from a tools-only server."""
+        if params.tools:
+            return types.ErrorData(
+                code=types.INVALID_REQUEST,
+                message="Sampling with MCP tools is not supported by this client",
+            )
+
+        messages: list[dict[str, Any]] = []
+        if params.systemPrompt:
+            messages.append({"role": "system", "content": params.systemPrompt})
+        for message in params.messages:
+            content = message.content
+            if isinstance(content, list):
+                parts: list[dict[str, Any]] = []
+                for item in content:
+                    converted = self._sampling_content(item)
+                    if isinstance(converted, types.ErrorData):
+                        return converted
+                    parts.append(converted)
+                messages.append({"role": message.role, "content": parts})
+            else:
+                converted = self._sampling_content(content)
+                if isinstance(converted, types.ErrorData):
+                    return converted
+                messages.append({"role": message.role, "content": converted})
+
+        reply = await self.chat(
+            messages,
+            [],
+            max_tokens=min(self._settings.llm_max_tokens, params.maxTokens),
+            temperature=params.temperature,
+            stop=params.stopSequences,
+        )
+        return types.CreateMessageResult(
+            role="assistant",
+            content=types.TextContent(type="text", text=reply.content or ""),
+            model=self._settings.llm_model,
+            stopReason="endTurn",
+        )
+
+    @staticmethod
+    def _sampling_content(content: Any) -> Any:
+        kind = getattr(content, "type", None)
+        if kind == "text":
+            return {"type": "text", "text": content.text}
+        if kind == "image":
+            return {
+                "type": "image_url",
+                "image_url": {"url": f"data:{content.mimeType};base64,{content.data}"},
+            }
+        return types.ErrorData(
+            code=types.INVALID_REQUEST,
+            message=f"Unsupported MCP sampling content: {kind}",
+        )
 
     async def aclose(self) -> None:
         await self._client.close()

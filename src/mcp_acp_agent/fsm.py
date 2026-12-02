@@ -36,6 +36,7 @@ from .state import (
     TextEvent,
     ToolCallRecord,
     ToolEndEvent,
+    ToolProgressEvent,
     ToolStartEvent,
     _noop,
 )
@@ -164,12 +165,14 @@ class AgentRunner:
         records = state.pending
 
         async def run_one(record: ToolCallRecord) -> None:
+            info = self.mcp.tool_info(record.namespaced)
             await emit(
                 ToolStartEvent(
                     call_id=record.call_id,
                     server=record.server,
                     tool=record.tool,
                     arguments=record.arguments,
+                    title=info.title if info else None,
                 )
             )
             needs_permission = (
@@ -183,8 +186,22 @@ class AgentRunner:
             if not allowed:
                 record.result = ToolResult(False, "", "Доступ к инструменту отклонён")
             else:
+                async def on_progress(
+                    progress: float, total: float | None, message: str | None
+                ) -> None:
+                    await emit(
+                        ToolProgressEvent(
+                            call_id=record.call_id,
+                            progress=progress,
+                            total=total,
+                            message=message,
+                        )
+                    )
+
                 record.result = await self.mcp.call_tool(
-                    record.namespaced, record.arguments
+                    record.namespaced,
+                    record.arguments,
+                    progress_callback=on_progress,
                 )
 
             result = record.result
@@ -194,6 +211,8 @@ class AgentRunner:
                     ok=result.ok,
                     output=result.text,
                     error=result.error,
+                    structured=result.structured,
+                    content=result.content,
                 )
             )
 

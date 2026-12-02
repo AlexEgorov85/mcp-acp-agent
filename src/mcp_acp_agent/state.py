@@ -82,6 +82,15 @@ class ToolStartEvent:
     server: str
     tool: str
     arguments: dict[str, Any]
+    title: str | None = None
+
+
+@dataclass
+class ToolProgressEvent:
+    call_id: str
+    progress: float
+    total: float | None = None
+    message: str | None = None
 
 
 @dataclass
@@ -90,6 +99,8 @@ class ToolEndEvent:
     ok: bool
     output: str
     error: str | None = None
+    structured: dict[str, Any] | None = None
+    content: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -115,6 +126,7 @@ class ErrorEvent:
 Event = (
     PhaseEvent
     | ToolStartEvent
+    | ToolProgressEvent
     | ToolEndEvent
     | TextEvent
     | DoneEvent

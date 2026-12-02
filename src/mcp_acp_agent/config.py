@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     agent_require_permission: bool = False
     agent_max_tool_result_chars: int = 8000
     agent_max_evidence_chars: int = 16000
+    agent_include_structured_content: bool = True
     agent_history_messages: int = 20
     agent_evidence_turns: int = 6
     agent_evidence_chars: int = 1000
@@ -90,6 +91,7 @@ class Settings(BaseSettings):
 
     # MCP
     mcp_config: Path = Path("mcp.json")
+    mcp_roots: str | None = None
 
     # Conversation persistence
     session_db: Path = Path("sessions.db")

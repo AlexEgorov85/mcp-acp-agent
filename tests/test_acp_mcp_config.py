@@ -118,7 +118,7 @@ def test_acp_new_session_stores_session_mcp_configs(tmp_path):
         )
         state = agent._sessions[response.session_id]
         assert state.mcp_configs is not None
-        manager = await agent._open_session_mcp(state.mcp_configs)
+        manager = await agent._open_session_mcp(state.mcp_configs, state.roots)
         names = [tool["function"]["name"] for tool in manager.tools_for_llm()]
         assert "echo__echo" in names
         await manager.close()

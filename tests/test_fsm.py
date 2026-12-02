@@ -50,7 +50,7 @@ class FakeMCP:
     def errors(self):
         return []
 
-    async def call_tool(self, name, arguments):
+    async def call_tool(self, name, arguments, progress_callback=None):
         self.calls.append((name, arguments))
         return self.result
 

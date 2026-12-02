@@ -42,7 +42,7 @@ LLM выбирает инструменты через нативный tool cal
 | Модуль | Ответственность |
 |---|---|---|
 | `config.py` | env-настройки + `mcp.json` через pydantic |
-| `mcp.py` | официальный `mcp` SDK: stdio/HTTP, tools, permissions, MCPPool |
+| `mcp.py` | официальный `mcp` SDK: tools, list_changed, progress, structured content, roots, sampling, transports |
 | `llm.py` | обёртка `openai.AsyncOpenAI`: tool calling |
 | `fsm.py` | SELECT → EXECUTE → OBSERVE → GROUND → ANSWER → VERIFY |
 | `state.py` | состояние, события, `RunResult` |
@@ -89,11 +89,15 @@ LLM_MODEL=your-model
 AGENT_MAX_STEPS=4
 AGENT_REQUIRE_TOOL_USE=true
 AGENT_REQUIRE_PERMISSION=false
+AGENT_MAX_TOOL_RESULT_CHARS=8000
+AGENT_MAX_EVIDENCE_CHARS=16000
+AGENT_INCLUDE_STRUCTURED_CONTENT=true
 AGENT_HISTORY_MESSAGES=20
 AGENT_EVIDENCE_TURNS=6
 AGENT_EVIDENCE_CHARS=1000
 AGENT_VERIFY_ANSWERS=true
 AGENT_VERIFY_MAX_RETRIES=1
+MCP_ROOTS=
 ```
 
 `mcp.json` — стандартный формат MCP:
@@ -155,6 +159,23 @@ SSE-сервер:
 
 На Windows для stdio-серверов на Node может понадобиться `"command": "npx.cmd"`.
 
+## MCP tools-only: что поддержано
+
+- `tools/list` с пагинацией и автообновлением по `notifications/tools/list_changed`;
+- `tools/call` с progress notifications и отменой;
+- текст, image, audio, resource, resource_link и `structuredContent`;
+- валидация `structuredContent` по `outputSchema` (средствами официального SDK);
+- tool annotations (`readOnlyHint` и т.д.) сохраняются, но не используются для автоматического разрешения;
+- `roots/list` из `MCP_ROOTS` / текущей директории / ACP `cwd`;
+- `sampling/createMessage` через LLM API;
+- `elicitation/create` — по умолчанию явный `decline`, если не передан свой обработчик;
+- logging notifications;
+- stdio, Streamable HTTP и SSE;
+- при `execution.taskSupport == "required"` вызов отклоняется с понятной ошибкой: task-augmented tools не входят в tools-only scope.
+
+Ресурсы и prompts как отдельные MCP-возможности не используются: сервер должен быть tools-only.
+Интерактивный OAuth не реализован; для HTTP/SSE используйте статические `headers` (например, Bearer token).
+
 ## CLI
 
 ```bash
@@ -205,6 +226,8 @@ MCP-серверы можно передать двумя способами:
 
 1. глобально в `mcp.json` — живут весь процесс;
 2. в `session/new` / `session/load` / `session/resume` / `session/fork` через `mcpServers` — подключаются на время конкретного `prompt` и закрываются после него.
+
+Корни (`roots/list`) для сессионного сервера формируются из `cwd` и `additional_directories` ACP-сессии.
 
 Такой lifecycle не разделяет anyio-контексты между задачами ACP-обработчиков. Цена — повторный запуск сессионных MCP-серверов на каждый ход; для тяжёлых серверов лучше использовать `mcp.json`.
 Поддерживаются stdio, Streamable HTTP и SSE. `AcpMcpServer` (MCP поверх ACP) пока не поддерживается.
@@ -290,6 +313,7 @@ ruff check src tests
 - ACP MCP-серверы: конвертация stdio/HTTP/SSE и подключение на сессию;
 - SQLite: сохранение evidence, миграция старой схемы;
 - MCP: реальный stdio-сервер, пустой `allowedTools`, политика подтверждений;
+- MCP tools-only: structured output, progress, list_changed, roots, sampling, все content-блоки;
 - реальный MCP stdio-сервер: `list_tools`, `call_tool` и полный цикл агента.
 
 ## Ограничения
@@ -299,6 +323,11 @@ ruff check src tests
 - MCP-серверы из ACP поднимаются на каждый `prompt`; для тяжёлых серверов используйте `mcp.json`.
 - SSE-транспорт реализован через официальный `sse_client`, но live-тест SSE не автоматизирован.
 - `AcpMcpServer` (MCP поверх ACP) не поддерживается.
+- Интерактивный OAuth для HTTP/SSE не реализован; используйте статические `headers`.
+- `sampling/createMessage` не поддерживает sampling с MCP tools; только текстовые/изображения-сообщения без tools.
+- `elicitation/create` по умолчанию отклоняется; кастомный обработчик можно передать в `MCPManager`.
+- Tools с `execution.taskSupport == "required"` отклоняются: task-augmented execution вне tools-only scope.
+- Ресурсы и prompts MCP не используются.
 - История хранит только текст `user`/`assistant`; evidence хранится отдельно в сокращённом виде.
 - Один процесс, SQLite, без распределённых сессий.
 

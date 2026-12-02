@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from acp import PROTOCOL_VERSION, Agent, run_agent
@@ -58,6 +59,7 @@ from .state import (
     RunResult,
     TextEvent,
     ToolEndEvent,
+    ToolProgressEvent,
     ToolStartEvent,
 )
 
@@ -69,6 +71,7 @@ class _SessionState:
     session: Session
     task: asyncio.Task[Any] | None = None
     mcp_configs: dict[str, McpServerConfig] | None = None
+    roots: list[Path] = field(default_factory=list)
 
 
 class ACPAgent(Agent):
@@ -120,10 +123,15 @@ class ACPAgent(Agent):
         self,
         cwd: str,
         mcp_servers: list[Any] | None = None,
+        additional_directories: list[str] | None = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
         session = await self._store.create(cwd=cwd)
-        state = _SessionState(session, mcp_configs=self._session_configs(mcp_servers, cwd))
+        state = _SessionState(
+            session,
+            mcp_configs=self._session_configs(mcp_servers, cwd),
+            roots=self._session_roots(cwd, additional_directories),
+        )
         await self._put_session(session.session_id, state)
         return NewSessionResponse(session_id=session.session_id)
 
@@ -132,13 +140,18 @@ class ACPAgent(Agent):
         cwd: str,
         session_id: str,
         mcp_servers: list[Any] | None = None,
+        additional_directories: list[str] | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
         session = await self._store.get(session_id)
         if session is None:
             return None
         await self._drop_session(session_id)
-        state = _SessionState(session, mcp_configs=self._session_configs(mcp_servers, cwd))
+        state = _SessionState(
+            session,
+            mcp_configs=self._session_configs(mcp_servers, cwd),
+            roots=self._session_roots(cwd, additional_directories),
+        )
         await self._put_session(session_id, state)
         # ACP expects the agent to replay the conversation to the client.
         for message in session.history:
@@ -150,13 +163,18 @@ class ACPAgent(Agent):
         session_id: str,
         cwd: str,
         mcp_servers: list[Any] | None = None,
+        additional_directories: list[str] | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
         session = await self._store.get(session_id)
         if session is None:
             raise ValueError(f"Сессия не найдена: {session_id}")
         await self._drop_session(session_id)
-        state = _SessionState(session, mcp_configs=self._session_configs(mcp_servers, cwd))
+        state = _SessionState(
+            session,
+            mcp_configs=self._session_configs(mcp_servers, cwd),
+            roots=self._session_roots(cwd, additional_directories),
+        )
         await self._put_session(session_id, state)
         return ResumeSessionResponse()
 
@@ -165,12 +183,17 @@ class ACPAgent(Agent):
         session_id: str,
         cwd: str,
         mcp_servers: list[Any] | None = None,
+        additional_directories: list[str] | None = None,
         **kwargs: Any,
     ) -> ForkSessionResponse:
         child = await self._store.fork(session_id, cwd)
         if child is None:
             raise ValueError(f"Сессия не найдена: {session_id}")
-        state = _SessionState(child, mcp_configs=self._session_configs(mcp_servers, cwd))
+        state = _SessionState(
+            child,
+            mcp_configs=self._session_configs(mcp_servers, cwd),
+            roots=self._session_roots(cwd, additional_directories),
+        )
         await self._put_session(child.session_id, state)
         return ForkSessionResponse(session_id=child.session_id)
 
@@ -220,7 +243,7 @@ class ACPAgent(Agent):
         session_mcp: MCPManager | None = None
         try:
             if state.mcp_configs:
-                session_mcp = await self._open_session_mcp(state.mcp_configs)
+                session_mcp = await self._open_session_mcp(state.mcp_configs, state.roots)
             managers: list[MCPBackend] = [self._global_mcp]
             if session_mcp is not None:
                 managers.append(session_mcp)
@@ -269,12 +292,30 @@ class ACPAgent(Agent):
             raise ValueError("ACP MCP servers: ни один сервер не поддерживается")
         return configs or None
 
+    @staticmethod
+    def _session_roots(
+        cwd: str, additional_directories: list[str] | None
+    ) -> list[Path]:
+        roots = [Path(cwd)]
+        roots.extend(Path(path) for path in (additional_directories or []))
+        result: list[Path] = []
+        seen: set[str] = set()
+        for root in roots:
+            key = str(root.resolve())
+            if key not in seen:
+                seen.add(key)
+                result.append(root)
+        return result
+
     async def _open_session_mcp(
-        self, configs: dict[str, McpServerConfig]
+        self, configs: dict[str, McpServerConfig], roots: list[Path]
     ) -> MCPManager:
         manager = MCPManager(
             McpConfig(servers=configs),
             max_result_chars=self._settings.agent_max_tool_result_chars,
+            include_structured=self._settings.agent_include_structured_content,
+            roots=roots,
+            sampling_callback=getattr(self._llm, "sample_mcp", None),
         )
         await manager.connect()
         if not manager.tools_for_llm():
@@ -338,11 +379,30 @@ class ACPAgent(Agent):
                 session_id,
                 ToolCallStart(
                     tool_call_id=event.call_id,
-                    title=f"{event.server}.{event.tool}",
+                    title=event.title or f"{event.server}.{event.tool}",
                     name=event.tool,
                     kind="other",
                     status="in_progress",
                     raw_input=event.arguments,
+                ),
+            )
+        elif isinstance(event, ToolProgressEvent):
+            message = event.message or f"{event.progress}/{event.total or '?'}"
+            await self._send(
+                session_id,
+                ToolCallProgress(
+                    tool_call_id=event.call_id,
+                    status="in_progress",
+                    content=[
+                        ContentToolCallContent(
+                            content=TextContentBlock(text=message[:4000])
+                        )
+                    ],
+                    raw_output={
+                        "progress": event.progress,
+                        "total": event.total,
+                        "message": event.message,
+                    },
                 ),
             )
         elif isinstance(event, ToolEndEvent):
@@ -351,12 +411,15 @@ class ACPAgent(Agent):
                 if event.output
                 else None
             )
+            raw_output: Any = event.output or event.error
+            if event.structured is not None:
+                raw_output = {"text": raw_output, "structured": event.structured}
             await self._send(
                 session_id,
                 ToolCallProgress(
                     tool_call_id=event.call_id,
                     status="completed" if event.ok else "failed",
-                    raw_output=event.output or event.error,
+                    raw_output=raw_output,
                     content=content,
                 ),
             )

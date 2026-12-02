@@ -42,8 +42,9 @@ def test_real_mcp_stdio_server():
 
             result = await mcp.call_tool("echo__echo", {"text": "hello"})
             assert result.ok is True
-            # Text content and structuredContent must not be duplicated.
-            assert result.text == "echo:hello"
+            # Text content and structuredContent are both preserved.
+            assert "echo:hello" in result.text
+            assert result.structured == {"result": "echo:hello"}
 
             runner = AgentRunner(
                 FakeLLM(),

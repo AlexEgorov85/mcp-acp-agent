@@ -25,6 +25,7 @@ from .state import (
     PhaseEvent,
     TextEvent,
     ToolEndEvent,
+    ToolProgressEvent,
     ToolStartEvent,
 )
 
@@ -89,21 +90,25 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         return 0
 
     mcp_config = load_mcp_config(settings.mcp_config)
-    async with MCPManager(
-        mcp_config, max_result_chars=settings.agent_max_tool_result_chars
-    ) as mcp:
-        if args.list_tools:
-            tools = mcp.describe()
-            if not tools:
-                print("MCP-инструменты не найдены.", file=sys.stderr)
-            for tool in tools:
-                print(f"{tool['name']}  ({tool['server']}.{tool['tool']})")
-            for error in mcp.errors:
-                print(f"MCP: {error}", file=sys.stderr)
-            return 0
+    llm = LLMClient(settings)
+    try:
+        async with MCPManager(
+            mcp_config,
+            max_result_chars=settings.agent_max_tool_result_chars,
+            include_structured=settings.agent_include_structured_content,
+            roots=_settings_roots(settings),
+            sampling_callback=llm.sample_mcp,
+        ) as mcp:
+            if args.list_tools:
+                tools = mcp.describe()
+                if not tools:
+                    print("MCP-инструменты не найдены.", file=sys.stderr)
+                for tool in tools:
+                    print(f"{tool['name']}  ({tool['server']}.{tool['tool']})")
+                for error in mcp.errors:
+                    print(f"MCP: {error}", file=sys.stderr)
+                return 0
 
-        llm = LLMClient(settings)
-        try:
             runner = AgentRunner(llm, mcp, settings)
 
             if args.acp:
@@ -131,8 +136,14 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
                 print()
             print(f"\n[session: {session.session_id}]", file=sys.stderr)
             return 0 if result.phase.value != "error" else 1
-        finally:
-            await llm.aclose()
+    finally:
+        await llm.aclose()
+
+
+def _settings_roots(settings: Settings) -> list[Path]:
+    if not settings.mcp_roots:
+        return [Path.cwd()]
+    return [Path(part.strip()) for part in settings.mcp_roots.split(",") if part.strip()]
 
 
 async def _get_session(args: argparse.Namespace, store: SessionStore) -> Session:
@@ -181,6 +192,12 @@ def _make_emitter(verbose: bool):
                 print(f"[{event.phase.value}]", file=sys.stderr)
         elif isinstance(event, ToolStartEvent):
             print(f"→ {event.server}.{event.tool}", file=sys.stderr)
+        elif isinstance(event, ToolProgressEvent):
+            total = f"/{event.total}" if event.total is not None else ""
+            print(
+                f"  progress {event.progress}{total} {event.message or ''}",
+                file=sys.stderr,
+            )
         elif isinstance(event, ToolEndEvent):
             status = "ok" if event.ok else "error"
             print(f"← {event.tool} ({status})", file=sys.stderr)

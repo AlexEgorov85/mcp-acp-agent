@@ -52,7 +52,7 @@ class FakeMCP:
     def errors(self):
         return []
 
-    async def call_tool(self, name, arguments):
+    async def call_tool(self, name, arguments, progress_callback=None):
         return ToolResult(True, f"data-{arguments.get('turn')}")
 
 
