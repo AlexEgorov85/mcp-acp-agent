@@ -116,7 +116,11 @@ class ACPAgent(Agent):
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=capabilities,
-            agent_info=Implementation(name="mcp-acp-agent", version=__version__),
+            agent_info=Implementation(
+                name="mcp-acp-agent",
+                title=f"prompts {self._settings.agent_prompts_version}",
+                version=__version__,
+            ),
         )
 
     async def new_session(

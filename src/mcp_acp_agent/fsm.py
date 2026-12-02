@@ -12,17 +12,11 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from . import __version__
 from .config import Settings
 from .llm import LLMClient, Reply, ToolCall
 from .mcp import MCPBackend, ToolResult
-from .prompts import (
-    ANSWER_SYSTEM_PROMPT,
-    SYSTEM_PROMPT,
-    VERIFY_SYSTEM_PROMPT,
-    answer_user_prompt,
-    prior_evidence_text,
-    verify_user_prompt,
-)
+from .prompts import load_prompt_library, prior_evidence_text
 from .state import (
     TERMINAL,
     AgentState,
@@ -53,7 +47,16 @@ class AgentRunner:
         self.llm = llm
         self.mcp = mcp
         self.settings = settings
-        self.system_prompt = settings.agent_system_prompt or SYSTEM_PROMPT
+        self.prompts = load_prompt_library(
+            settings.agent_prompts_dir, settings.agent_prompts_version
+        )
+        self.system_prompt = settings.agent_system_prompt or self.prompts.system
+        log.info(
+            "Agent %s, prompts %s (%s)",
+            __version__,
+            self.prompts.version,
+            self.prompts.root,
+        )
 
     async def run(
         self,
@@ -254,7 +257,7 @@ class AgentRunner:
             answer = state.draft
         else:
             messages: list[dict[str, Any]] = [
-                {"role": "system", "content": ANSWER_SYSTEM_PROMPT}
+                {"role": "system", "content": self.prompts.answer_system}
             ]
             if state.repair_feedback:
                 messages.append(
@@ -270,7 +273,9 @@ class AgentRunner:
             messages.append(
                 {
                     "role": "user",
-                    "content": answer_user_prompt(state.question, evidence, prior),
+                    "content": self.prompts.answer_user_prompt(
+                        state.question, evidence, prior
+                    ),
                 }
             )
             reply = await self.llm.chat(messages, [])
@@ -290,10 +295,12 @@ class AgentRunner:
         evidence = self._evidence_text(state)
         prior = prior_evidence_text(state.prior_evidence, self.settings.agent_evidence_chars)
         messages = [
-            {"role": "system", "content": VERIFY_SYSTEM_PROMPT},
+            {"role": "system", "content": self.prompts.verify_system},
             {
                 "role": "user",
-                "content": verify_user_prompt(state.question, evidence, answer, prior),
+                "content": self.prompts.verify_user_prompt(
+                    state.question, evidence, answer, prior
+                ),
             },
         ]
         reply = await self.llm.chat(messages, [])
@@ -377,6 +384,8 @@ class AgentRunner:
             phase=state.phase,
             calls=state.calls,
             evidence=self._evidence_items(state),
+            agent_version=__version__,
+            prompt_version=self.prompts.version,
             user_message=user_message,
             assistant_message={"role": "assistant", "content": answer},
         )

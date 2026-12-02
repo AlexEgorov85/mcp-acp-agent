@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .acp import serve
 from .config import Settings, default_config_path, load_app_config
 from .fsm import AgentRunner
@@ -34,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mcp-acp-agent",
         description="Универсальный агент: OpenAI-совместимый LLM + MCP + ACP",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument("question", nargs="*", help="Вопрос агенту")
     parser.add_argument("--acp", action="store_true", help="Запустить ACP-сервер (stdio)")
@@ -83,6 +89,10 @@ async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         settings = settings.model_copy(update=overrides)
 
     logging.getLogger().setLevel(settings.log_level.upper())
+    print(
+        f"Agent v{__version__} | prompts {settings.agent_prompts_version}",
+        file=sys.stderr,
+    )
 
     store = SessionStore(settings.session_db)
     await store.initialize()

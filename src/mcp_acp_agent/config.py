@@ -87,6 +87,8 @@ class AgentSection(BaseModel):
     verify_answers: bool | None = None
     verify_max_retries: int | None = None
     system_prompt: str | None = None
+    prompts_dir: str | None = None
+    prompts_version: str | None = None
 
 
 class McpSection(BaseModel):
@@ -143,6 +145,8 @@ class Settings(BaseSettings):
     agent_verify_answers: bool = True
     agent_verify_max_retries: int = 1
     agent_system_prompt: str | None = None
+    agent_prompts_dir: str = str(Path(__file__).resolve().parents[2] / "prompts")
+    agent_prompts_version: str = "v1.0.0"
 
     mcp_roots: str | None = None
     session_db: Path = Path("sessions.db")
@@ -248,6 +252,12 @@ def load_app_config(
     set_if_absent("agent_verify_answers", agent.verify_answers)
     set_if_absent("agent_verify_max_retries", agent.verify_max_retries)
     set_if_absent("agent_system_prompt", agent.system_prompt)
+    if agent.prompts_dir:
+        set_if_absent(
+            "agent_prompts_dir",
+            str((config_path.parent / agent.prompts_dir).resolve()),
+        )
+    set_if_absent("agent_prompts_version", agent.prompts_version)
 
     if file_config.mcp.roots:
         set_if_absent("mcp_roots", ",".join(file_config.mcp.roots))

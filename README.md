@@ -42,6 +42,7 @@ LLM выбирает инструменты через нативный tool cal
 | Модуль | Ответственность |
 |---|---|---|
 | `config.py` | env-настройки + `config.json` через pydantic |
+| `prompts.py` | загрузка версионированных Markdown-промптов |
 | `mcp.py` | официальный `mcp` SDK: tools, list_changed, progress, structured content, roots, sampling, transports |
 | `llm.py` | обёртка `openai.AsyncOpenAI`: tool calling |
 | `fsm.py` | SELECT → EXECUTE → OBSERVE → GROUND → ANSWER → VERIFY |
@@ -92,7 +93,9 @@ copy config.example.json config.json
     "evidence_turns": 6,
     "evidence_chars": 1000,
     "verify_answers": true,
-    "verify_max_retries": 1
+    "verify_max_retries": 1,
+    "prompts_dir": "prompts",
+    "prompts_version": "v1.0.0"
   },
   "mcp": {
     "roots": ["."],
@@ -138,6 +141,31 @@ MCP_CORP_TOKEN=...
 ```
 
 `config.json` и `.env` находятся в `.gitignore`. В репозитории лежит только `config.example.json`. В нём сервер `corp` отключён (`enabled: false`) и показан пример токена.
+
+## Промпты и версии
+
+Все промпты лежат в Markdown-файлах в `prompts/<version>/`:
+
+```
+prompts/
+└── v1.0.0/
+    ├── system.md
+    ├── answer_system.md
+    ├── verify_system.md
+    ├── answer_user.md
+    └── verify_user.md
+```
+
+Версия выбирается в `config.json`:
+
+```json
+"agent": {
+  "prompts_dir": "prompts",
+  "prompts_version": "v1.0.0"
+}
+```
+
+Версия агента — `0.1.0` (`--version`, логи, ACP `agentInfo`). Версия промптов передаётся в `RunResult`, логи и ACP `agentInfo.title`. Если папка версии или файл отсутствует — агент падает при инициализации; fallback-промптов нет. Подробности — в `prompts/README.md`.
 
 `requiresPermission`:
 
@@ -207,6 +235,9 @@ SSE-сервер:
 ## CLI
 
 ```bash
+# версия агента
+python -m mcp_acp_agent --version
+
 # новый диалог
 python -m mcp_acp_agent "Сколько строк в README?"
 

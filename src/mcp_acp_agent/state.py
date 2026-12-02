@@ -144,6 +144,8 @@ class RunResult:
     phase: Phase
     calls: list[ToolCallRecord]
     evidence: list[dict[str, Any]]
+    agent_version: str
+    prompt_version: str
     user_message: dict[str, Any]
     assistant_message: dict[str, Any]
 

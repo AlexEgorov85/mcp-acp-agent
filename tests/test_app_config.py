@@ -81,4 +81,5 @@ def test_missing_config_uses_defaults(tmp_path):
         tmp_path / "missing.json", env_file=tmp_path / "missing.env"
     )
     assert settings.agent_max_steps == 4
+    assert settings.agent_prompts_version == "v1.0.0"
     assert mcp_config.servers == {}

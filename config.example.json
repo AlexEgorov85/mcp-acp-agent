@@ -18,7 +18,9 @@
     "evidence_turns": 6,
     "evidence_chars": 1000,
     "verify_answers": true,
-    "verify_max_retries": 1
+    "verify_max_retries": 1,
+    "prompts_dir": "prompts",
+    "prompts_version": "v1.0.0"
   },
   "mcp": {
     "roots": ["."],
